@@ -182,13 +182,11 @@ By file:
 
 ## Helm schemas and workload scanners
 
-These checks run in the existing path-scoped `Helm` workflow, inside the
-current required `CI` result. They report findings and timings but do not
-change the merge decision. Existing Helm versions and installer admission and
-integration coverage stay in place. A runner-only change selects a separate
-advisory job in that same workflow; it does not select the required installer
-lint/build job. Installer chart and profile changes still select the existing
-installer job through its `installer` condition.
+The advisory Helm, public API, and CSI jobs run alongside the required jobs in
+the `CI` workflow. The required `CI` result can finish while these three jobs
+are still running. Changes to the Helm scanner or its UI values fixture select
+the advisory Helm job. Installer chart and profile changes select both the
+required Helm jobs and the advisory Helm job.
 
 The runner directly lints and renders `osac-ui/charts/ui` with the shared
 `tools/fixtures/osac-ui-chart-ci-values.yaml` fixture. It renders the
@@ -202,15 +200,19 @@ Those OpenShift schemas are downloaded from the versioned community snapshot and
 verified against checked-in SHA-256 digests. Standard resources use the
 explicitly pinned Kubernetes 1.30 fallback, independent of the OpenShift
 version argument. Every handoff is logged; unexpected skips, missing schemas,
-or scan errors are `INCOMPLETE`. Fixtures cover Kubernetes validation, exact
+or scan errors are `INCOMPLETE`. Empty YAML documents are excluded from the
+resource totals. Fixtures cover Kubernetes validation, exact
 group/version/kind handoff, the OpenShift Route schema, the Kubernetes fallback
 from the OpenShift pass, and the CRD catalog.
 
 KubeLinter and Checkov receive the same rendered first-party component chart
 files, including the UI chart. The report lists input files and Kubernetes
 object counts for each scanner. KubeLinter runs with
-`--fail-on-invalid-resource`; malformed resources and unrecognized output are
-`INCOMPLETE`. Failed behavior fixtures or missing expected renders also make
+`--fail-on-invalid-resource`. A load failure makes the scan `INCOMPLETE` even
+when it also reports policy findings. Checkov must account for the input
+objects in its resource count and report no parser errors or Kubernetes loader
+skip warnings before the scan is considered complete. Failed behavior fixtures
+or missing expected renders also make
 the corresponding scan `INCOMPLETE`, even if the observed partial output has
 zero findings. The default rule bundles remain advisory; there are no rule
 allowlists or suppressions.
@@ -251,19 +253,25 @@ charts:
 python3 tools/advisory-workload-checks.py --self-test-only
 ```
 
-For protobuf compatibility, the path-scoped proto workflow runs
+For protobuf compatibility, the advisory public API job runs
 `buf breaking` v1.50.0 on the generated `proto/public` API against the event's
 full base SHA (the pull request base or merge-group base). The job requires a
-40-character SHA and runs clean and known-bad fixtures through the same Git-ref
-and `proto/public` invocation used for the production comparison. It asserts the
+40-character SHA and extracts only the public module from that commit. It
+compares temporary public-only workspaces using the dependency locks and
+breaking rules from each side. The temporary configs omit lint settings and
+the repository's local lint plugin. The clean and known-bad fixtures use the
+same snapshot and comparison commands as CI. The fixture asserts the
 `FIELD_SAME_TYPE` rule on the intentional field type change. If fixture
 verification fails, the production comparison is `UNVERIFIED`, never reported
-as clean. Generated code drift remains a separate existing check. To run the
-comparison locally, replace `BASE_SHA` with the pull request's base commit:
+as clean. Each fixture command has a one-minute deadline, and the repository
+comparison has a five-minute deadline within a 15-minute job. A comparison
+timeout with verified fixtures is `INCOMPLETE`. From the repository root with
+Buf v1.50.0, yq, and jq installed, run the same script with the pull request's
+base SHA.
 
 ```bash
 BASE_SHA="$(git rev-parse origin/main)" # use the pull request's base SHA to match CI
-buf breaking proto --against ".git#ref=${BASE_SHA},subdir=proto" --path public
+bash tools/advisory-buf-breaking.sh "${BASE_SHA}"
 ```
 
 The CSI `make test` target uses the Go version from

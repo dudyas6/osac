@@ -169,13 +169,14 @@ def run_command(
     cwd: Path | None = None,
     timeout: int = 900,
     env: dict[str, str] | None = None,
+    merge_stderr: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         command,
         cwd=cwd,
         text=True,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
         timeout=timeout,
         env=env,
         check=False,
@@ -306,9 +307,12 @@ def run_kubeconform(
 
 
 def checkov_command(engine: str, target: Path) -> tuple[list[str], dict[str, str] | None]:
+    # Only mount generated files and fixtures. Podman needs a private SELinux
+    # label to let the container read them on enforcing hosts.
+    mount_mode = "ro,Z" if Path(engine).name == "podman" else "ro"
     return container_command(engine, [
         "run", "--rm",
-        "--volume", f"{target.resolve()}:/osac-manifests:ro",
+        "--volume", f"{target.resolve()}:/osac-manifests:{mount_mode}",
         "--workdir", "/tmp",
         CHECKOV_IMAGE,
         "--framework", "kubernetes",
@@ -317,15 +321,33 @@ def checkov_command(engine: str, target: Path) -> tuple[list[str], dict[str, str
     ])
 
 
-def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], str]:
+def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], list[str]]:
     command, env = checkov_command(engine, target)
-    process = run_command(command, timeout=900, env=env)
-    return process.returncode, parse_json_output(process.stdout, "Checkov"), process.stdout
+    process = run_command(command, timeout=900, env=env, merge_stderr=False)
+    if process.stderr.strip():
+        print_output("Checkov diagnostics", process.stderr)
+    diagnostics = [
+        line for line in process.stderr.splitlines()
+        if "Kubernetes skipping " in line
+    ]
+    return process.returncode, parse_json_output(process.stdout, "Checkov"), diagnostics
 
 
 def result_resources(report_data: dict[str, Any]) -> list[dict[str, Any]]:
     resources = report_data.get("resources")
-    return resources if isinstance(resources, list) else []
+    if not isinstance(resources, list):
+        return []
+    # Kubeconform emits these verbose records for empty documents without
+    # counting them in the summary. Keep unknown or malformed records.
+    return [
+        item for item in resources
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get("filename"), str)
+            and all(item.get(key) == "" for key in ("kind", "name", "version", "status", "msg"))
+            and "validationErrors" not in item
+        )
+    ]
 
 
 def valid_kubeconform_report(report_data: dict[str, Any]) -> bool:
@@ -378,21 +400,41 @@ def checkov_failures(report_data: dict[str, Any]) -> list[dict[str, Any]]:
 
 def valid_checkov_report(report_data: dict[str, Any]) -> bool:
     results = report_data.get("results")
-    if not isinstance(results, dict) or not all(
-        isinstance(results.get(key), list)
-        for key in ("failed_checks", "passed_checks", "skipped_checks")
-    ):
+    summary = report_data.get("summary")
+    if not isinstance(summary, dict) or not isinstance(results, dict):
         return False
-    parsing_errors = report_data.get("parsing_errors", results.get("parsing_errors", []))
-    return isinstance(parsing_errors, list)
+    if report_data.get("check_type") != "kubernetes":
+        return False
+    count = summary.get("resource_count")
+    if type(count) is not int or count < 0:
+        return False
+    for key in ("passed", "failed", "skipped", "parsing_errors"):
+        entries = results.get(key if key == "parsing_errors" else f"{key}_checks")
+        if not isinstance(entries, list) or type(summary.get(key)) is not int or summary[key] != len(entries):
+            return False
+    return True
 
 
 def kube_linter_rejection_messages(output: str) -> list[str]:
     return [
         line.strip()
         for line in output.splitlines()
-        if re.search(r"parse|unmarshal|decode|invalid resource", line, re.IGNORECASE)
+        if re.search(
+            r"failed-to-load-object|failed to (?:load|parse|decode)|"
+            r"(?:error|failed) (?:while )?unmarshaling|invalid resource",
+            line,
+            re.IGNORECASE,
+        )
     ]
+
+
+def kube_linter_finding_count(output: str) -> int | None:
+    match = re.search(r"found\s+(\d+)\s+lint errors?", output, re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    if any(line.strip() == "No lint errors found!" for line in output.splitlines()):
+        return 0
+    return None
 
 
 def relative_path(raw_path: str, base: Path) -> str:
@@ -543,7 +585,7 @@ def check_schema_fixture(
 ) -> bool:
     started = time.monotonic()
     try:
-        clean = write_fixture(fixture_root / "clean", "manifest.yaml", clean_content)
+        clean = write_fixture(fixture_root / "clean", "manifest.yaml", "---\n# Empty document\n---\n" + clean_content)
         bad = write_fixture(fixture_root / "bad", "manifest.yaml", bad_content)
         clean_rc, clean_data, clean_output = run_kubeconform(
             binary, clean.parent, schema, version, cache, fallback_schemas=fallback_schemas
@@ -714,7 +756,9 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
                 timeout=120,
             )
             invalid_workload = write_fixture(
-                fixtures / "kube-linter-invalid", "manifest.yaml", "apiVersion: [broken\nkind: Pod\n"
+                fixtures / "kube-linter-invalid",
+                "manifest.yaml",
+                BAD_WORKLOAD_FIXTURE + "  nodeSelector: 123\n",
             )
             invalid_result = run_command(
                 [str(kube_linter), "lint", "--fail-on-invalid-resource", str(invalid_workload.parent)],
@@ -725,10 +769,15 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             print_output("KubeLinter invalid-resource fixture", invalid_result.stdout)
             rule_fixture_passed = (
                 clean_result.returncode == 0
+                and kube_linter_finding_count(clean_result.stdout) == 0
+                and not kube_linter_rejection_messages(clean_result.stdout)
                 and bad_result.returncode != 0
-                and bool(re.search(r"found\s+\d+\s+lint errors?", bad_result.stdout, re.IGNORECASE))
+                and (kube_linter_finding_count(bad_result.stdout) or 0) > 0
+                and not kube_linter_rejection_messages(bad_result.stdout)
             )
-            invalid_fixture_passed = invalid_result.returncode != 0
+            invalid_fixture_passed = (
+                invalid_result.returncode != 0 and bool(kube_linter_rejection_messages(invalid_result.stdout))
+            )
             passed = rule_fixture_passed and invalid_fixture_passed
             statuses["kube-linter"] = passed
             report.add(
@@ -741,8 +790,8 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             report.add(
                 "KubeLinter invalid-resource fixture",
                 "clean" if invalid_fixture_passed else "incomplete",
-                "--fail-on-invalid-resource rejected malformed YAML" if invalid_fixture_passed
-                else "malformed YAML was not rejected",
+                "invalid Kubernetes object produced a load failure" if invalid_fixture_passed
+                else "invalid Kubernetes object did not produce a load failure",
                 time.monotonic() - started,
             )
         except Exception as error:
@@ -756,16 +805,20 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
     if isinstance(engine, str):
         started = time.monotonic()
         try:
-            clean_rc, clean_data, clean_out = run_checkov(engine, clean_workload.parent)
-            bad_rc, bad_data, bad_out = run_checkov(engine, bad_workload.parent)
-            print_output("Checkov clean fixture", clean_out)
-            print_output("Checkov known-bad fixture", bad_out)
+            clean_rc, clean_data, clean_skips = run_checkov(engine, clean_workload.parent)
+            bad_rc, bad_data, bad_skips = run_checkov(engine, bad_workload.parent)
+            print_output("Checkov clean fixture", json.dumps(clean_data, indent=2))
+            print_output("Checkov known-bad fixture", json.dumps(bad_data, indent=2))
             clean_failed = checkov_failures(clean_data)
             bad_failed = checkov_failures(bad_data)
             passed = (
                 clean_rc == 0
+                and bad_rc == 1
                 and valid_checkov_report(clean_data)
                 and valid_checkov_report(bad_data)
+                and not (clean_skips or bad_skips)
+                and all(data["summary"]["parsing_errors"] == 0 for data in (clean_data, bad_data))
+                and all(data["summary"]["resource_count"] == 1 for data in (clean_data, bad_data))
                 and not clean_failed
                 and bool(bad_failed)
             )
@@ -980,7 +1033,7 @@ def report_kube_linter(
             print(f"KubeLinter rule {check}: {count}")
         for filename, count in sorted(files.items()):
             print(f"KubeLinter file {filename}: {count}")
-        match = re.search(r"found\s+(\d+)\s+lint errors?", process.stdout, re.IGNORECASE)
+        count = kube_linter_finding_count(process.stdout)
         rejection_messages = kube_linter_rejection_messages(process.stdout)
         for message in rejection_messages:
             print(f"KubeLinter rejected/parse diagnostic: {message}")
@@ -988,26 +1041,18 @@ def report_kube_linter(
         if not input_files or not input_objects:
             state = "incomplete"
             detail = "no rendered Kubernetes objects were supplied to KubeLinter"
-        elif not match:
+        elif rejection_messages:
             state = "incomplete"
-            diagnostic_count = len(rejection_messages)
-            detail = (
-                f"tool exited {process.returncode} without a findings summary after "
-                f"{diagnostic_count} parse/rejection diagnostic(s); input was "
-                f"{input_objects} object(s) in {input_files} file(s), but rejected object count is unavailable"
-            )
+            detail = f"{len(rejection_messages)} load/rejection diagnostic(s) for {input_objects} input object(s)"
+        elif count is None:
+            state = "incomplete"
+            detail = f"KubeLinter exited {process.returncode} without a recognized findings summary"
+        elif process.returncode != (1 if count else 0):
+            state = "incomplete"
+            detail = f"KubeLinter exited {process.returncode} after reporting {count} lint finding(s)"
         else:
-            count = int(match.group(1)) if match else 0
-            if process.returncode not in (0, 1) or (process.returncode == 0 and count != 0) or (
-                process.returncode == 1 and count == 0
-            ):
-                state = "incomplete"
-                detail = f"KubeLinter exited {process.returncode} after reporting {count} lint finding(s)"
-            else:
-                state = "findings" if count else "clean"
-                detail = (
-                    f"{count} finding(s) in {input_objects} input object(s) across {input_files} file(s)"
-                )
+            state = "findings" if count else "clean"
+            detail = f"{count} finding(s) in {input_objects} input object(s) across {input_files} file(s)"
         if not inputs_complete or not fixture_verified:
             state = "incomplete"
             detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + (
@@ -1028,12 +1073,7 @@ def report_checkov(
 ) -> None:
     started = time.monotonic()
     try:
-        command, env = container_command(engine, ["run", "--rm", CHECKOV_IMAGE, "--version"])
-        version = run_command(command, timeout=180, env=env)
-        print_output("Checkov version", version.stdout)
-        if version.returncode or CHECKOV_VERSION not in version.stdout:
-            raise RuntimeError("pinned Checkov image did not report the expected version")
-        code, data, _ = run_checkov(engine, manifests)
+        code, data, loader_skips = run_checkov(engine, manifests)
         failures = checkov_failures(data)
         print(f"--- Checkov findings ({len(failures)}) ---")
         for item in failures:
@@ -1048,38 +1088,26 @@ def report_checkov(
             print(f"Checkov rule {check}: {count}")
         for filename, count in sorted(files.items()):
             print(f"Checkov file {filename}: {count}")
-        results = data.get("results", {})
         input_files, input_objects = count_manifest_objects(manifests)
         print(f"Checkov: input coverage: {input_objects} Kubernetes object(s) in {input_files} file(s)")
-        parsing_errors = data.get("parsing_errors", [])
-        if isinstance(results, dict):
-            parsing_errors = parsing_errors or results.get("parsing_errors", [])
-        for error in parsing_errors:
-            print(f"Checkov parsing error: {error}")
+        state = "incomplete"
         if not valid_checkov_report(data):
-            state = "incomplete"
-            detail = "Checkov output was missing the expected findings report"
-        elif not input_files or not input_objects:
-            state = "incomplete"
-            detail = "no rendered Kubernetes objects were supplied to Checkov"
-        elif parsing_errors:
-            state = "incomplete"
-            detail = (
-                f"{len(failures)} finding(s), {len(parsing_errors)} parsing/rejection error(s) "
-                f"among {input_objects} input object(s) in {input_files} file(s)"
-            )
-        elif failures:
-            state = "findings"
+            detail = "Checkov did not produce a consistent Kubernetes results and coverage report"
+        else:
+            parsing_errors = data["results"]["parsing_errors"]
+            for error in parsing_errors:
+                print(f"Checkov parsing error: {error}")
+            processed = data["summary"]["resource_count"]
             detail = (
                 f"{len(failures)} finding(s) across {len(files)} file(s); "
-                f"{input_objects} input object(s) in {input_files} file(s), same corpus as KubeLinter"
+                f"Checkov counted {processed} of {input_objects} input object(s) in {input_files} file(s); "
+                f"{len(parsing_errors)} parsing error(s), {len(loader_skips)} Kubernetes loader skip warning(s)"
             )
-        elif code:
-            state = "incomplete"
-            detail = f"Checkov exited {code} without failed checks"
-        else:
-            state = "clean"
-            detail = f"0 failed checks on {input_objects} input object(s) across {input_files} file(s)"
+            if input_objects and processed == input_objects and not (parsing_errors or loader_skips):
+                if code == (1 if failures else 0):
+                    state = "findings" if failures else "clean"
+                else:
+                    detail += f"; unexpected exit status {code}"
         if not inputs_complete or not fixture_verified:
             state = "incomplete"
             detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + (

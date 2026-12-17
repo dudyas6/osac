@@ -12,7 +12,7 @@
 # as separate alternatives: four disjoint full patterns as separate entries
 # would require a single file to satisfy all of them, which no real file does.
 
-# CI wiring changes run all checks except proto-check, which needs its own match.
+# CI wiring changes run all checks except the proto checks, which need their own match.
 ci-config:
   - '{.github/workflows/ci.yml,.github/filters/ci-filters.yml}'
 
@@ -318,9 +318,12 @@ helm-osac-ui:
 helm-osac-installer:
   - '{osac-installer/charts/**,osac-installer/values/**,osac-installer/ct.yaml,osac-installer/Makefile,osac-installer/scripts/test-mce-render.py,osac-installer/scripts/test-lvms-optional-path-render.py,osac-installer/scripts/test-billing-render.py,osac-installer/scripts/test-chart-name-independence-render.py,osac-installer/scripts/test-networking-values.py,osac-installer/scripts/test-networking-provisioning-overlay.py,osac-installer/scripts/testdata/**,osac-installer/scripts/test-network-class-step.py,osac-installer/scripts/test-netris-ca-lifecycle.py,osac-installer/scripts/test-bmf-render.py,osac-installer/scripts/lib.sh,osac-installer/scripts/test-infra-ready-wait.sh,osac-installer/scripts/test-input-validation.sh,osac-installer/scripts/test-validation-diagnostics.py,.github/workflows/helm-lint.yaml}'
 
-# Runs only the advisory workload render job in the existing Helm workflow.
+# Selects advisory renders for changes to the scanner and its CI inputs.
 advisory-workload-checks:
-  - '{tools/advisory-workload-checks.py,tools/fixtures/osac-ui-chart-ci-values.yaml}'
+  - '{tools/advisory-workload-checks.py,tools/fixtures/osac-ui-chart-ci-values.yaml,.github/workflows/advisory-helm.yaml}'
+
+advisory-buf:
+  - '{.github/workflows/advisory-buf.yaml,tools/advisory-buf-breaking.sh}'
 
 # Gates check-generated-code.yaml.
 proto-check:
