@@ -25,6 +25,7 @@ jobs:
       crds: ${{ steps.pick.outputs.crds }}
       lint: ${{ steps.pick.outputs.lint }}
       installer: ${{ steps.pick.outputs.installer }}
+      advisory: ${{ steps.pick.outputs.advisory }}
     steps:
       - id: pick
         env:
@@ -66,6 +67,11 @@ jobs:
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -z "${CHANGED}" || "${CHANGED}" == *"|helm-"* || "${CHANGED}" == *"|advisory-workload-checks|"* ]]; then
+            echo "advisory=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "advisory=false" >> "$GITHUB_OUTPUT"
           fi
 
   helm-crds-sync:
@@ -296,7 +302,76 @@ jobs:
           fi
         done
 
-    - name: Advisory rendered-manifest checks
+
+  # This separate advisory job keeps changes to the runner from selecting the
+  # required installer build/lint job. It still lives inside the existing Helm
+  # workflow called by CI, and its result cannot fail the aggregate.
+  advisory-rendered-manifest-checks:
+    name: Advisory rendered-manifest checks
+    needs: charts
+    if: needs.charts.outputs.advisory == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+    - name: Checkout repository
+      id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Helm
+      id: setup-helm
+      uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+      with:
+        version: v3.22.0
+
+    - name: Set up Python
+      id: setup-python
+      uses: ./.github/actions/setup-python
+
+    - name: Prepare infrastructure Helm charts
+      id: prepare-infra
+      uses: ./.github/actions/prepare-helm-infra
+
+    - name: Prepare devstack Helm charts
+      id: prepare-devstack
+      uses: ./.github/actions/prepare-helm-devstack
+
+    - name: Build installer chart dependencies
+      id: build-installer-dependencies
+      working-directory: osac-installer
+      run: helm dependency build charts/osac/
+
+    - name: Run advisory workload checks
       if: always()
-      continue-on-error: true
-      run: python3 tools/advisory-workload-checks.py
+      env:
+        CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
+        HELM_SETUP_RESULT: ${{ steps.setup-helm.outcome }}
+        PYTHON_SETUP_RESULT: ${{ steps.setup-python.outcome }}
+        INFRA_SETUP_RESULT: ${{ steps.prepare-infra.outcome }}
+        DEVSTACK_SETUP_RESULT: ${{ steps.prepare-devstack.outcome }}
+        DEPENDENCY_BUILD_RESULT: ${{ steps.build-installer-dependencies.outcome }}
+      run: |
+        set -uo pipefail
+        for result in "${CHECKOUT_RESULT}" "${HELM_SETUP_RESULT}" "${PYTHON_SETUP_RESULT}" \
+          "${INFRA_SETUP_RESULT}" "${DEVSTACK_SETUP_RESULT}" "${DEPENDENCY_BUILD_RESULT}"; do
+          if [[ "${result}" != success ]]; then
+            detail="checkout=${CHECKOUT_RESULT}, Helm=${HELM_SETUP_RESULT}, Python=${PYTHON_SETUP_RESULT}, infra=${INFRA_SETUP_RESULT}, devstack=${DEVSTACK_SETUP_RESULT}, installer-dependencies=${DEPENDENCY_BUILD_RESULT}"
+            echo "## Advisory rendered-manifest checks" >> "$GITHUB_STEP_SUMMARY"
+            echo "**State: INCOMPLETE** — prerequisite setup did not complete (${detail})." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=advisory-workload-checks::INCOMPLETE: prerequisite setup did not complete."
+            exit 0
+          fi
+        done
+        set +e
+        timeout --signal=TERM --kill-after=30s 35m python3 tools/advisory-workload-checks.py
+        status=$?
+        if [[ "${status}" == 124 || "${status}" == 137 ]]; then
+          echo "**State: INCOMPLETE** — advisory workload checks reached their 35-minute command deadline." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-workload-checks::INCOMPLETE: runner reached its command deadline."
+        elif [[ "${status}" != 0 ]]; then
+          echo "**State: INCOMPLETE** — advisory workload runner exited ${status}." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-workload-checks::INCOMPLETE: runner exited unexpectedly."
+        fi
+        exit 0

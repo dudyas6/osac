@@ -48,6 +48,7 @@
   group: unit
   kind: go-make-test
   dir: osac-csi-driver
+  timeout: 120  # Leaves a 30-minute summary/cleanup margin after the bounded make target.
   filters: [code, unit-tests-osac-csi-driver]
   advisory: true
 - id: Unit tests (osac-metering/adapters)

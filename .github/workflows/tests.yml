@@ -152,18 +152,29 @@ jobs:
         run: |
           started=$SECONDS
           set +e
-          make test
+          timeout --signal=TERM --kill-after=30s 90m make test
           status=$?
           echo "duration=$((SECONDS - started))" >> "$GITHUB_OUTPUT"
+          if [[ "$status" == 124 || "$status" == 137 ]]; then
+            echo "result=timeout" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" == 0 ]]; then
+            echo "result=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=failure" >> "$GITHUB_OUTPUT"
+          fi
           exit "$status"
       - name: Summarize advisory CSI Make target
         if: always() && inputs.kind == 'go-make-test'
         env:
           RESULT: ${{ steps.csi-make-test.outcome }}
+          COMMAND_RESULT: ${{ steps.csi-make-test.outputs.result }}
           DURATION: ${{ steps.csi-make-test.outputs.duration }}
         run: |
-          if [[ "${RESULT}" == "success" ]]; then
+          if [[ "${COMMAND_RESULT}" == "success" && "${RESULT}" == "success" ]]; then
             echo "**Advisory CSI make test: CLEAN** (${DURATION}s)" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${COMMAND_RESULT}" == "timeout" ]]; then
+            echo "**Advisory CSI make test: INCOMPLETE** — the bounded make target reached its 90-minute deadline (${DURATION:-unknown}s). This does not gate CI." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=advisory-csi-make-test::INCOMPLETE: make test reached its 90-minute deadline."
           elif [[ "${RESULT}" == "failure" ]]; then
             echo "**Advisory CSI make test: FAILURE** (${DURATION:-unknown}s); inspect the test log. This does not gate CI." >> "$GITHUB_STEP_SUMMARY"
             echo "::warning title=advisory-csi-make-test::make test failed; advisory only."

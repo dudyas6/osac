@@ -180,7 +180,7 @@ jobs:
   helm-lint:
     name: Helm
     needs: plan
-    if: contains(needs.plan.outputs.changed, '|helm-')
+    if: contains(needs.plan.outputs.changed, '|helm-') || contains(needs.plan.outputs.changed, '|advisory-workload-checks|')
     permissions:
       contents: read
     uses: ./.github/workflows/helm-lint.yaml

@@ -81,17 +81,16 @@ jobs:
           exit 0
         fi
 
-        # Verify Buf accepts a clean API and identifies an intentional field
-        # type change before trusting the repository comparison.
+        # Exercise the exact production invocation against a temporary Git
+        # baseline with the same `proto/public` module boundary.
         if ! fixture_dir=$(mktemp -d); then
           echo "**Fixture state: INCOMPLETE** — could not create temporary Buf fixtures." >> "$GITHUB_STEP_SUMMARY"
           echo "::warning title=advisory-buf-breaking::INCOMPLETE: could not create fixture directory."
           exit 0
         fi
         trap 'rm -rf "${fixture_dir}"' EXIT
-        for tree in base clean bad; do
-          mkdir -p "${fixture_dir}/${tree}"
-          cat > "${fixture_dir}/${tree}/buf.yaml" <<'YAML'
+        mkdir -p "${fixture_dir}/proto/public"
+        cat > "${fixture_dir}/proto/buf.yaml" <<'YAML'
         version: v2
         modules:
           - path: .
@@ -99,22 +98,31 @@ jobs:
           use:
             - FILE
         YAML
-          cat > "${fixture_dir}/${tree}/sample.proto" <<'PROTO'
+        cat > "${fixture_dir}/proto/public/sample.proto" <<'PROTO'
         syntax = "proto3";
         package advisory.fixture.v1;
         message Sample {
           string id = 1;
         }
         PROTO
-        done
-        sed -i 's/string id/int32 id/' "${fixture_dir}/bad/sample.proto"
+        git init --quiet "${fixture_dir}"
+        git -C "${fixture_dir}" config user.name "Advisory fixture"
+        git -C "${fixture_dir}" config user.email "advisory-fixture@example.invalid"
+        git -C "${fixture_dir}" add proto
+        git -C "${fixture_dir}" commit --quiet -m "fixture baseline"
+        fixture_sha=$(git -C "${fixture_dir}" rev-parse HEAD)
         fixture_ok=true
-        if ! buf breaking "${fixture_dir}/clean" --against "${fixture_dir}/base" --error-format=json > "${fixture_dir}/clean.json" 2>&1; then
+        if ! (cd "${fixture_dir}" && buf breaking proto \
+          --against ".git#ref=${fixture_sha},subdir=proto" \
+          --path public --error-format=json) > "${fixture_dir}/clean.json" 2>&1; then
           fixture_ok=false
         fi
-        if buf breaking "${fixture_dir}/bad" --against "${fixture_dir}/base" --error-format=json > "${fixture_dir}/bad.json" 2>&1; then
+        sed -i 's/string id/int32 id/' "${fixture_dir}/proto/public/sample.proto"
+        if (cd "${fixture_dir}" && buf breaking proto \
+          --against ".git#ref=${fixture_sha},subdir=proto" \
+          --path public --error-format=json) > "${fixture_dir}/bad.json" 2>&1; then
           fixture_ok=false
-        elif ! jq -se 'length > 0 and all(.[]; has("type") and has("path"))' "${fixture_dir}/bad.json" >/dev/null; then
+        elif ! jq -se 'length > 0 and any(.[]; .type == "FIELD_SAME_TYPE" and ((.path | tostring) | contains("sample.proto")))' "${fixture_dir}/bad.json" >/dev/null; then
           fixture_ok=false
         fi
         echo "Buf clean fixture output:"
@@ -142,12 +150,25 @@ jobs:
         elapsed=$((SECONDS - started))
         cat "${output}"
         if [[ "${status}" == 0 ]]; then
-          echo "**State: clean** — no public API breaking changes against ${BASE_SHA} (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
+          production_state="CLEAN — no public API breaking changes"
+          production_count=0
         elif jq -se 'length > 0 and all(.[]; has("type") and has("path"))' "${output}" >/dev/null; then
           count=$(jq -s 'length' "${output}")
-          echo "**State: FINDINGS** — ${count} public API breaking change(s) against ${BASE_SHA} (${elapsed}s); inspect this step's log. Advisory only." >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning title=advisory-buf-breaking::${count} public API compatibility finding(s); advisory only."
+          production_state="FINDINGS — ${count} public API breaking change(s)"
+          production_count=${count}
         else
-          echo "**State: INCOMPLETE** — buf breaking exited ${status} without a parseable violations report (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
+          production_state="INCOMPLETE — buf breaking exited ${status} without a parseable violations report"
+          production_count=0
+        fi
+        if [[ "${fixture_ok}" != true ]]; then
+          echo "**State: UNVERIFIED** — fixture verification failed; production comparison result: ${production_state} against ${BASE_SHA} (${elapsed}s). Inspect the logs; no clean result is claimed." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::UNVERIFIED: fixture failed; production comparison is not trusted."
+        elif [[ "${status}" == 0 ]]; then
+          echo "**State: clean** — no public API breaking changes against ${BASE_SHA} (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
+        elif [[ "${production_state}" == FINDINGS* ]]; then
+          echo "**State: FINDINGS** — ${production_count} public API breaking change(s) against ${BASE_SHA} (${elapsed}s); inspect this step's log. Advisory only." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::${production_count} public API compatibility finding(s); advisory only."
+        else
+          echo "**State: INCOMPLETE** — ${production_state} (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
           echo "::warning title=advisory-buf-breaking::INCOMPLETE: inspect setup and command output."
         fi

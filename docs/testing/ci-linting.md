@@ -185,37 +185,54 @@ By file:
 These checks run in the existing path-scoped `Helm` workflow, inside the
 current required `CI` result. They report findings and timings but do not
 change the merge decision. Existing Helm versions and installer admission and
-integration coverage stay in place.
+integration coverage stay in place. A runner-only change selects a separate
+advisory job in that same workflow; it does not select the required installer
+lint/build job. Installer chart and profile changes still select the existing
+installer job through its `installer` condition.
 
-The runner directly lints and renders `osac-ui/charts/ui`. It renders the
+The runner directly lints and renders `osac-ui/charts/ui` with the shared
+`tools/fixtures/osac-ui-chart-ci-values.yaml` fixture. It renders the
 component chart set already used by the Helm matrix, plus the installer CI
 values and environment profiles. Strict Kubeconform runs against both the
 Kubernetes 1.30 schema set and OpenShift 4.17 schemas, with an additional
-pinned CRD catalog. The Kubernetes pass explicitly hands `Route` and
-`SecurityContextConstraints` resources to the OpenShift pass; the OpenShift
-pass validates the complete render set, including those kinds, and falls back
-to the pinned Kubernetes schemas for standard resources. Every handoff is
-logged, and any other missing schema or scan error is reported as
-`INCOMPLETE`. Clean and known-bad fixtures exercise the Kubernetes, OpenShift,
-and CRD schemas separately. The KubeLinter and Checkov comparison scans receive
-the same rendered first-party component charts, including the UI chart. Their
-default rules are advisory only; there are no rule allowlists or suppressions.
+pinned CRD catalog. The Kubernetes pass explicitly hands
+`route.openshift.io/v1/Route` and
+`security.openshift.io/v1/SecurityContextConstraints` to the OpenShift pass.
+Those OpenShift schemas are downloaded from the versioned community snapshot and
+verified against checked-in SHA-256 digests. Standard resources use the
+explicitly pinned Kubernetes 1.30 fallback, independent of the OpenShift
+version argument. Every handoff is logged; unexpected skips, missing schemas,
+or scan errors are `INCOMPLETE`. Fixtures cover Kubernetes validation, exact
+group/version/kind handoff, the OpenShift Route schema, the Kubernetes fallback
+from the OpenShift pass, and the CRD catalog.
+
+KubeLinter and Checkov receive the same rendered first-party component chart
+files, including the UI chart. The report lists input files and Kubernetes
+object counts for each scanner. KubeLinter runs with
+`--fail-on-invalid-resource`; malformed resources and unrecognized output are
+`INCOMPLETE`. Failed behavior fixtures or missing expected renders also make
+the corresponding scan `INCOMPLETE`, even if the observed partial output has
+zero findings. The default rule bundles remain advisory; there are no rule
+allowlists or suppressions.
 
 | Input or tool | Pin |
 |---|---|
 | Helm | `v3.22.0`, preserving the existing workflow pin |
 | Kubernetes schemas | `yannh/kubernetes-json-schema` commit `9680ca44334f09af1a899226a45d7ec49946998c`; Kubernetes `1.30.0` |
-| OpenShift schemas | `openshiftjsonschema.dev`, version `4.17.0` (the versioned `v4.17.0-standalone-strict` schema directory), followed by the pinned Kubernetes schemas for standard resources |
+| OpenShift schemas | `openshiftjsonschema.dev` `v4.17.0-standalone-strict`; `route-route-v1.json` SHA-256 `0fc3a2b26268d6e9e9a9ef36823a15cb30b58f4cb9286232d20cb4c83b7d8f63`; `securitycontextconstraints-security-v1.json` SHA-256 `39b5b6babdd2294a7c5f5d657561b3c736e4d428c702fa75ca70dc9da3acc06b` |
 | CRD schemas | `datreeio/CRDs-catalog` commit `d2e317b7e8745be8edec578f8fab731be1a4a345` |
-| Kubernetes-to-OpenShift handoff | `Route` and `SecurityContextConstraints` are skipped only by the Kubernetes pass and checked by the OpenShift pass |
+| Kubernetes-to-OpenShift handoff | exact `route.openshift.io/v1/Route` and `security.openshift.io/v1/SecurityContextConstraints` GVKs are skipped only by the Kubernetes pass and checked by the OpenShift pass |
 | Kubeconform | `0.8.0`; Linux amd64 release SHA-256 `9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883` |
 | KubeLinter | `0.8.3`; Linux release SHA-256 `618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1` |
 | Checkov | `3.4.14`; image `docker.io/bridgecrew/checkov@sha256:88a33c2e04916457842d798cba680a7e1aaaec265235a272e2308a68d94caaee` |
 
 The OpenShift schemas are community-maintained and explicitly disclaim Red Hat
-affiliation. They are selected by the supported OpenShift version. Kubeconform
-checks the Kubernetes 1.30 schema set independently and uses that same pinned
-set as the OpenShift pass's fallback for standard Kubernetes resources.
+affiliation. This render corpus uses the two digest-pinned OpenShift schemas
+listed above; standard resources use the pinned Kubernetes 1.30 snapshot. The
+runner does not derive schemas from CRDs in this repository and does not parse
+Kubernetes YAML embedded inside ConfigMaps. For example, the outer LVMS
+ConfigMap is checked, but its embedded `LVMCluster` document is not. These are
+scope limits, not silently skipped schemas.
 
 On Linux x86_64, install Helm `v3.22.0`, Go/Make dependencies, and Docker or
 Podman. Prepare the same installer dependencies as CI, then run the checker:
@@ -225,9 +242,10 @@ make -C osac-installer helm-deps helm-infra-deps
 python3 tools/advisory-workload-checks.py
 ```
 
-The command downloads and verifies Kubeconform and KubeLinter, and runs the
-pinned Checkov container. `--self-test-only` runs a clean and known-bad fixture
-through each scanner without rendering charts:
+The command downloads and verifies Kubeconform, KubeLinter, and the digest-pinned
+OpenShift schema files, and runs the pinned Checkov container. `--self-test-only`
+runs clean and known-bad fixtures through each scanner without rendering
+charts:
 
 ```bash
 python3 tools/advisory-workload-checks.py --self-test-only
@@ -236,9 +254,12 @@ python3 tools/advisory-workload-checks.py --self-test-only
 For protobuf compatibility, the path-scoped proto workflow runs
 `buf breaking` v1.50.0 on the generated `proto/public` API against the event's
 full base SHA (the pull request base or merge-group base). The job requires a
-40-character SHA and verifies clean and known-bad proto fixtures. Generated
-code drift remains a separate existing check. To run the comparison locally,
-replace `BASE_SHA` with the pull request's base commit:
+40-character SHA and runs clean and known-bad fixtures through the same Git-ref
+and `proto/public` invocation used for the production comparison. It asserts the
+`FIELD_SAME_TYPE` rule on the intentional field type change. If fixture
+verification fails, the production comparison is `UNVERIFIED`, never reported
+as clean. Generated code drift remains a separate existing check. To run the
+comparison locally, replace `BASE_SHA` with the pull request's base commit:
 
 ```bash
 BASE_SHA="$(git rev-parse origin/main)" # use the pull request's base SHA to match CI
@@ -253,14 +274,19 @@ advisory entry beside the existing CSI Ginkgo suite:
 make -C osac-csi-driver test
 ```
 
+CI bounds that command to 90 minutes inside a 120-minute job. A command timeout
+is reported as `INCOMPLETE`; manual and runner cancellation behavior still needs
+merge-queue verification.
+
 ### Rendered workload baseline
 
-The first successful hosted run on this tooling change will record the fresh
-`main` schema, KubeLinter and Checkov counts and durations in the job summary
-and logs, including per-file and per-rule findings where the tool supplies
-them. A static baseline is not claimed here because this implementation
-environment has no Helm, Kubeconform or KubeLinter binary; failed downloads,
-missing dependencies, or missing schemas are labeled `INCOMPLETE`, not
-`clean`. KubeLinter and Checkov counts are shown side by side on identical
-rendered inputs; their rule sets are different, so their counts are a pilot
-comparison rather than equivalent severity scores.
+No rendered-workload baseline is claimed yet. A run on this branch measures the
+PR checkout, not a fresh `main` snapshot; record a main baseline only from an
+explicitly identified main commit and include that SHA with the results. Each
+run records its ref and full checkout SHA in the summary and logs. The job
+summary and logs report counts, timings, per-file and per-rule findings, and
+component/installer render coverage. Failed downloads, missing dependencies,
+missing schemas, failed fixtures, or incomplete renders are labeled
+`INCOMPLETE`, not `CLEAN`. KubeLinter and Checkov use the same component render
+corpus and report its input file/object counts; their rule sets differ, so
+finding totals are a pilot comparison rather than equivalent severity scores.

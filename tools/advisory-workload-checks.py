@@ -45,17 +45,40 @@ KUBERNETES_SCHEMA = (
     "{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/"
     "{{.ResourceKind}}{{.KindSuffix}}.json"
 )
-OPENSHIFT_SCHEMA = (
-    "https://openshiftjsonschema.dev/"
-    "{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/"
-    "{{.ResourceKind}}{{.KindSuffix}}.json"
+OPENSHIFT_KUBERNETES_FALLBACK_SCHEMA = (
+    "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/"
+    "9680ca44334f09af1a899226a45d7ec49946998c/"
+    "1.30.0-standalone-strict/{{.ResourceKind}}{{.KindSuffix}}.json"
 )
 CRD_SCHEMA = (
     "https://raw.githubusercontent.com/datreeio/CRDs-catalog/"
     "d2e317b7e8745be8edec578f8fab731be1a4a345/"
     "{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 )
-KUBERNETES_HANDOFF_KINDS = ("Route", "SecurityContextConstraints")
+OPENSHIFT_SCHEMA_ASSETS = {
+    "route-route-v1.json": (
+        "https://openshiftjsonschema.dev/v4.17.0-standalone-strict/route-route-v1.json",
+        "0fc3a2b26268d6e9e9a9ef36823a15cb30b58f4cb9286232d20cb4c83b7d8f63",
+    ),
+    "securitycontextconstraints-security-v1.json": (
+        "https://openshiftjsonschema.dev/v4.17.0-standalone-strict/securitycontextconstraints-security-v1.json",
+        "39b5b6babdd2294a7c5f5d657561b3c736e4d428c702fa75ca70dc9da3acc06b",
+    ),
+}
+KUBERNETES_HANDOFF_GVKS = (
+    "route.openshift.io/v1/Route",
+    "security.openshift.io/v1/SecurityContextConstraints",
+)
+KUBERNETES_HANDOFF_RESOURCES = {
+    ("route.openshift.io/v1", "Route"),
+    ("security.openshift.io/v1", "SecurityContextConstraints"),
+}
+KUBECONFORM_STATUSES = {
+    "statusValid",
+    "statusInvalid",
+    "statusError",
+    "statusSkipped",
+}
 
 COMPONENT_CHARTS = [
     ("osac-operator", "operator-crds", None),
@@ -89,6 +112,30 @@ def verified_download(url: str, expected_sha: str, destination: Path) -> bytes:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(data)
     return data
+
+
+def prepare_openshift_schemas(cache: Path, report: Report) -> Path | None:
+    started = time.monotonic()
+    schema_dir = cache / "openshift-v4.17.0-standalone-strict"
+    try:
+        schema_dir.mkdir(parents=True, exist_ok=True)
+        for filename, (url, expected_sha) in OPENSHIFT_SCHEMA_ASSETS.items():
+            content = verified_download(url, expected_sha, cache / "schema-downloads" / filename)
+            (schema_dir / filename).write_bytes(content)
+        report.add(
+            "OpenShift 4.17 schemas",
+            "clean",
+            "downloaded and SHA-256 verified Route and SecurityContextConstraints schemas",
+            time.monotonic() - started,
+        )
+        return schema_dir
+    except Exception as error:
+        report.add("OpenShift 4.17 schemas", "incomplete", str(error), time.monotonic() - started)
+        return None
+
+
+def openshift_schema_template(schema_dir: Path) -> str:
+    return str(schema_dir / "{{.ResourceKind}}{{.KindSuffix}}.json")
 
 
 class Report:
@@ -164,7 +211,12 @@ def container_command(engine: str, arguments: list[str]) -> tuple[list[str], dic
 
 
 def install_tools(cache: Path, report: Report) -> dict[str, Path | str | None]:
-    result: dict[str, Path | str | None] = {"kubeconform": None, "kube-linter": None, "checkov_engine": None}
+    result: dict[str, Path | str | None] = {
+        "kubeconform": None,
+        "kube-linter": None,
+        "checkov_engine": None,
+        "openshift_schema": None,
+    }
     bin_dir = cache / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
@@ -215,6 +267,7 @@ def install_tools(cache: Path, report: Report) -> dict[str, Path | str | None]:
             report.add("Checkov setup", "incomplete", str(error))
     else:
         report.add("Checkov setup", "incomplete", "Docker or Podman is required for the pinned Checkov image")
+    result["openshift_schema"] = prepare_openshift_schemas(cache, report)
     return result
 
 
@@ -275,6 +328,46 @@ def result_resources(report_data: dict[str, Any]) -> list[dict[str, Any]]:
     return resources if isinstance(resources, list) else []
 
 
+def valid_kubeconform_report(report_data: dict[str, Any]) -> bool:
+    summary = report_data.get("summary")
+    resources = result_resources(report_data)
+    if not isinstance(summary, dict) or not resources:
+        return False
+    required_counts = ("valid", "invalid", "errors", "skipped")
+    if any(type(summary.get(key)) is not int or summary[key] < 0 for key in required_counts):
+        return False
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("filename"), str)
+        or not isinstance(item.get("kind"), str)
+        or not isinstance(item.get("version"), str)
+        or item.get("status") not in KUBECONFORM_STATUSES
+        for item in resources
+    ):
+        return False
+    status_counts = Counter(item["status"] for item in resources)
+    return (
+        status_counts["statusValid"] == summary["valid"]
+        and status_counts["statusInvalid"] == summary["invalid"]
+        and status_counts["statusError"] == summary["errors"]
+        and status_counts["statusSkipped"] == summary["skipped"]
+        and sum(summary[key] for key in required_counts) == len(resources)
+    )
+
+
+def count_manifest_objects(manifests: Path) -> tuple[int, int]:
+    files = sorted(path for path in manifests.rglob("*.yaml") if path.is_file())
+    count = 0
+    for path in files:
+        content = path.read_text(encoding="utf-8")
+        for document in re.split(r"(?m)^\s*---\s*(?:#.*)?$", content):
+            has_api_version = re.search(r"(?m)^apiVersion:\s*\S+", document)
+            has_kind = re.search(r"(?m)^kind:\s*\S+", document)
+            if has_api_version and has_kind:
+                count += 1
+    return len(files), count
+
+
 def checkov_failures(report_data: dict[str, Any]) -> list[dict[str, Any]]:
     results = report_data.get("results", {})
     if not isinstance(results, dict):
@@ -285,7 +378,21 @@ def checkov_failures(report_data: dict[str, Any]) -> list[dict[str, Any]]:
 
 def valid_checkov_report(report_data: dict[str, Any]) -> bool:
     results = report_data.get("results")
-    return isinstance(results, dict) and isinstance(results.get("failed_checks"), list)
+    if not isinstance(results, dict) or not all(
+        isinstance(results.get(key), list)
+        for key in ("failed_checks", "passed_checks", "skipped_checks")
+    ):
+        return False
+    parsing_errors = report_data.get("parsing_errors", results.get("parsing_errors", []))
+    return isinstance(parsing_errors, list)
+
+
+def kube_linter_rejection_messages(output: str) -> list[str]:
+    return [
+        line.strip()
+        for line in output.splitlines()
+        if re.search(r"parse|unmarshal|decode|invalid resource", line, re.IGNORECASE)
+    ]
 
 
 def relative_path(raw_path: str, base: Path) -> str:
@@ -343,6 +450,14 @@ spec:
       containers:
         - name: app
           image: nginx:1.27
+"""
+
+BAD_CONFIGMAP_FIXTURE = """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: advisory-bad-configmap
+data:
+  mode: 42
 """
 
 OPENSHIFT_ROUTE_FIXTURE = """apiVersion: route.openshift.io/v1
@@ -441,7 +556,9 @@ def check_schema_fixture(
         clean_summary = clean_data.get("summary", {})
         bad_summary = bad_data.get("summary", {})
         passed = (
-            clean_rc == 0
+            valid_kubeconform_report(clean_data)
+            and valid_kubeconform_report(bad_data)
+            and clean_rc == 0
             and clean_summary.get("valid", 0) == 1
             and clean_summary.get("invalid", 0) == 0
             and clean_summary.get("errors", 0) == 0
@@ -461,11 +578,59 @@ def check_schema_fixture(
         return False
 
 
+def check_handoff_fixture(binary: Path, fixture_root: Path, cache: Path, report: Report) -> bool:
+    started = time.monotonic()
+    name = "Kubeconform Kubernetes-to-OpenShift handoff"
+    try:
+        fixture = write_fixture(
+            fixture_root,
+            "handoff.yaml",
+            CLEAN_FIXTURE + "---\n" + OPENSHIFT_ROUTE_FIXTURE,
+        )
+        code, data, output = run_kubeconform(
+            binary,
+            fixture.parent,
+            KUBERNETES_SCHEMA,
+            "1.30.0",
+            cache,
+            KUBERNETES_HANDOFF_GVKS,
+        )
+        print_output(f"{name} fixture", output)
+        resources = result_resources(data)
+        handoffs = {
+            (item.get("version"), item.get("kind"))
+            for item in resources
+            if item.get("status") == "statusSkipped"
+        }
+        summary = data.get("summary", {})
+        passed = (
+            code == 0
+            and valid_kubeconform_report(data)
+            and summary.get("valid") == 1
+            and summary.get("invalid") == 0
+            and summary.get("errors") == 0
+            and summary.get("skipped") == 1
+            and handoffs == {("route.openshift.io/v1", "Route")}
+        )
+        report.add(
+            name,
+            "clean" if passed else "incomplete",
+            "core ConfigMap validated and only route.openshift.io/v1/Route handed to OpenShift"
+            if passed else "fixture did not prove exact API group/version/kind handoff",
+            time.monotonic() - started,
+        )
+        return passed
+    except Exception as error:
+        report.add(name, "incomplete", str(error), time.monotonic() - started)
+        return False
+
+
 def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_cache: Path, report: Report) -> dict[str, bool]:
     fixtures = scratch / "fixtures"
     statuses: dict[str, bool] = {}
 
     kubeconform = tools.get("kubeconform")
+    openshift_schema = tools.get("openshift_schema")
     if isinstance(kubeconform, Path):
         statuses["Kubeconform Kubernetes"] = check_schema_fixture(
             "Kubeconform Kubernetes",
@@ -478,18 +643,39 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             schema_cache,
             report,
         )
-        statuses["Kubeconform OpenShift"] = check_schema_fixture(
-            "Kubeconform OpenShift",
-            kubeconform,
-            fixtures / "openshift",
-            OPENSHIFT_ROUTE_FIXTURE,
-            BAD_OPENSHIFT_ROUTE_FIXTURE,
-            OPENSHIFT_SCHEMA,
-            "4.17.0",
-            schema_cache,
-            report,
-            fallback_schemas=(KUBERNETES_SCHEMA,),
+        statuses["Kubeconform Kubernetes-to-OpenShift handoff"] = check_handoff_fixture(
+            kubeconform, fixtures / "handoff", schema_cache, report
         )
+        if isinstance(openshift_schema, Path):
+            openshift_template = openshift_schema_template(openshift_schema)
+            statuses["Kubeconform OpenShift"] = check_schema_fixture(
+                "Kubeconform OpenShift",
+                kubeconform,
+                fixtures / "openshift",
+                OPENSHIFT_ROUTE_FIXTURE,
+                BAD_OPENSHIFT_ROUTE_FIXTURE,
+                openshift_template,
+                "4.17.0",
+                schema_cache,
+                report,
+                fallback_schemas=(OPENSHIFT_KUBERNETES_FALLBACK_SCHEMA,),
+            )
+            statuses["Kubeconform OpenShift Kubernetes fallback"] = check_schema_fixture(
+                "Kubeconform OpenShift Kubernetes fallback",
+                kubeconform,
+                fixtures / "openshift-kubernetes-fallback",
+                CLEAN_FIXTURE,
+                BAD_CONFIGMAP_FIXTURE,
+                openshift_template,
+                "4.17.0",
+                schema_cache,
+                report,
+                fallback_schemas=(OPENSHIFT_KUBERNETES_FALLBACK_SCHEMA,),
+            )
+        else:
+            for scanner in ("Kubeconform OpenShift", "Kubeconform OpenShift Kubernetes fallback"):
+                statuses[scanner] = False
+                report.add(f"{scanner} fixtures", "incomplete", "digest-pinned OpenShift schemas are unavailable")
         statuses["Kubeconform CRD"] = check_schema_fixture(
             "Kubeconform CRD",
             kubeconform,
@@ -502,7 +688,13 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             report,
         )
     else:
-        for scanner in ("Kubeconform Kubernetes", "Kubeconform OpenShift", "Kubeconform CRD"):
+        for scanner in (
+            "Kubeconform Kubernetes",
+            "Kubeconform Kubernetes-to-OpenShift handoff",
+            "Kubeconform CRD",
+            "Kubeconform OpenShift",
+            "Kubeconform OpenShift Kubernetes fallback",
+        ):
             statuses[scanner] = False
             report.add(f"{scanner} fixtures", "incomplete", "pinned kubeconform binary is unavailable")
 
@@ -513,16 +705,44 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
     if isinstance(kube_linter, Path):
         started = time.monotonic()
         try:
-            clean_result = run_command([str(kube_linter), "lint", str(clean_workload.parent)], timeout=120)
-            bad_result = run_command([str(kube_linter), "lint", str(bad_workload.parent)], timeout=120)
+            clean_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(clean_workload.parent)],
+                timeout=120,
+            )
+            bad_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(bad_workload.parent)],
+                timeout=120,
+            )
+            invalid_workload = write_fixture(
+                fixtures / "kube-linter-invalid", "manifest.yaml", "apiVersion: [broken\nkind: Pod\n"
+            )
+            invalid_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(invalid_workload.parent)],
+                timeout=120,
+            )
             print_output("KubeLinter clean fixture", clean_result.stdout)
             print_output("KubeLinter known-bad fixture", bad_result.stdout)
-            passed = clean_result.returncode == 0 and bad_result.returncode != 0 and "found" in bad_result.stdout.lower()
+            print_output("KubeLinter invalid-resource fixture", invalid_result.stdout)
+            rule_fixture_passed = (
+                clean_result.returncode == 0
+                and bad_result.returncode != 0
+                and bool(re.search(r"found\s+\d+\s+lint errors?", bad_result.stdout, re.IGNORECASE))
+            )
+            invalid_fixture_passed = invalid_result.returncode != 0
+            passed = rule_fixture_passed and invalid_fixture_passed
             statuses["kube-linter"] = passed
             report.add(
                 "KubeLinter fixtures",
-                "clean" if passed else "incomplete",
-                "clean manifest accepted and known-bad Pod findings reported" if passed else "fixture expectations were not met",
+                "clean" if rule_fixture_passed else "incomplete",
+                "clean manifest accepted and known-bad Pod findings reported" if rule_fixture_passed
+                else "policy fixture expectations were not met",
+                time.monotonic() - started,
+            )
+            report.add(
+                "KubeLinter invalid-resource fixture",
+                "clean" if invalid_fixture_passed else "incomplete",
+                "--fail-on-invalid-resource rejected malformed YAML" if invalid_fixture_passed
+                else "malformed YAML was not rejected",
                 time.monotonic() - started,
             )
         except Exception as error:
@@ -613,10 +833,10 @@ def render_installer(helm: str, manifest_root: Path, report: Report) -> bool:
         infra_values: list[str] = []
         instance_values: list[str] = []
         if base:
-            infra_values.append(f"--values values/{base}/infra.yaml")
-            instance_values.append(f"--values values/{base}/instance.yaml")
+            infra_values.extend(["--values", f"values/{base}/infra.yaml"])
+            instance_values.extend(["--values", f"values/{base}/instance.yaml"])
         if (directory / "infra.yaml").is_file():
-            infra_values.append(f"--values values/{profile}/infra.yaml")
+            infra_values.extend(["--values", f"values/{profile}/infra.yaml"])
             for stem, chart in (("osac-deps", "charts/osac-deps"), ("osac-infra", "charts/osac-infra")):
                 command = [helm, "template", stem, chart, *infra_values]
                 process = run_command(command, cwd=INSTALLER, timeout=600)
@@ -628,7 +848,7 @@ def render_installer(helm: str, manifest_root: Path, report: Report) -> bool:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(process.stdout, encoding="utf-8")
         if (directory / "instance.yaml").is_file():
-            instance_values.append(f"--values values/{profile}/instance.yaml")
+            instance_values.extend(["--values", f"values/{profile}/instance.yaml"])
             sets: list[tuple[str, str]] = [
                 ("--set", "service.externalHostname=fulfillment-api.example.com"),
                 ("--set", "service.internalHostname=fulfillment-internal-api.example.com"),
@@ -656,8 +876,10 @@ def report_kubeconform(
     version: str,
     cache: Path,
     report: Report,
-    handoff_kinds: tuple[str, ...] = (),
+    handoff_gvks: tuple[str, ...] = (),
     fallback_schemas: tuple[str, ...] = (),
+    inputs_complete: bool = True,
+    fixture_verified: bool = True,
 ) -> None:
     started = time.monotonic()
     try:
@@ -667,82 +889,143 @@ def report_kubeconform(
             schema,
             version,
             cache,
-            handoff_kinds,
+            handoff_gvks,
             fallback_schemas,
         )
         summary = data.get("summary", {})
-        invalid = int(summary.get("invalid", 0))
-        errors = int(summary.get("errors", 0))
-        skipped = int(summary.get("skipped", 0))
         resources = result_resources(data)
+        files, input_objects = count_manifest_objects(manifests)
+        invalid = summary.get("invalid", 0)
+        errors = summary.get("errors", 0)
+        skipped = summary.get("skipped", 0)
         expected_skipped = [
             item for item in resources
-            if item.get("status") == "SKIPPED" and item.get("kind") in KUBERNETES_HANDOFF_KINDS
+            if item.get("status") == "statusSkipped"
+            and (item.get("version"), item.get("kind")) in KUBERNETES_HANDOFF_RESOURCES
         ] if name.endswith("Kubernetes 1.30") else []
-        unexpected_skips = skipped - len(expected_skipped)
+        unexpected_skips = skipped != len(expected_skipped)
         by_file: Counter[str] = Counter()
         for item in resources:
-            if item.get("status") not in (None, "VALID", "SKIPPED"):
+            if item.get("status") in {"statusInvalid", "statusError"}:
                 by_file[relative_path(str(item.get("filename", "unknown")), manifests)] += 1
         visible_data = dict(data)
-        visible_data["resources"] = [item for item in resources if item.get("status") != "VALID"]
+        visible_data["resources"] = [item for item in resources if item.get("status") != "statusValid"]
         print_output(f"{name} findings", json.dumps(visible_data, indent=2))
+        print(f"{name}: input coverage: {input_objects} Kubernetes object(s) in {files} file(s)")
         for filename, count in sorted(by_file.items()):
             print(f"{name}: {filename}: {count} invalid/error resource(s)")
         for item in expected_skipped:
             print(
-                f"{name}: explicitly handed {item.get('kind')} "
-                f"({item.get('version')}) to the OpenShift 4.17 schema pass"
+                f"{name}: explicitly handed {item.get('version')}/{item.get('kind')} "
+                "to the OpenShift 4.17 schema pass"
             )
-        if errors or unexpected_skips != 0 or (code and not invalid):
+        if not valid_kubeconform_report(data):
             state = "incomplete"
             detail = (
-                f"{summary.get('valid', 0)} valid, {invalid} invalid, {errors} errors, "
-                f"{skipped} skipped ({len(expected_skipped)} explicitly handed to OpenShift); "
-                "inspect missing schemas and tool logs"
+                "Kubeconform output was empty, malformed, or inconsistent with its summary"
+            )
+        elif len(resources) != input_objects:
+            state = "incomplete"
+            detail = (
+                f"Kubeconform reported {len(resources)} resource(s) for {input_objects} input object(s) "
+                f"across {files} file(s); object coverage does not match"
+            )
+        elif errors or unexpected_skips or (code and not invalid):
+            state = "incomplete"
+            detail = (
+                f"{summary['valid']} valid, {invalid} invalid, {errors} errors, {skipped} skipped "
+                f"({len(expected_skipped)} exact OpenShift handoff(s)); inspect schemas and tool logs"
             )
         elif invalid:
             state = "findings"
             detail = (
-                f"{summary.get('valid', 0)} valid, {invalid} invalid resource(s), "
+                f"{summary['valid']} valid, {invalid} invalid resource(s), "
                 f"{errors} errors, {len(expected_skipped)} OpenShift resource(s) handed off"
             )
-        elif code:
-            state = "incomplete"
-            detail = f"kubeconform exited {code} without a valid findings summary"
         else:
             state = "clean"
             detail = (
-                f"{summary.get('valid', 0)} valid, 0 invalid, 0 errors; "
+                f"{summary['valid']} valid, 0 invalid, 0 errors; "
                 f"{len(expected_skipped)} OpenShift resource(s) explicitly handed to the OCP pass"
             )
+        if not inputs_complete or not fixture_verified:
+            reasons = []
+            if not inputs_complete:
+                reasons.append("one or more expected Helm renders are missing")
+            if not fixture_verified:
+                reasons.append("one or more Kubeconform fixtures did not verify behavior")
+            state = "incomplete"
+            detail = f"PARTIAL/UNVERIFIED; underlying result: {detail}; " + "; ".join(reasons)
         report.add(name, state, detail, time.monotonic() - started)
     except Exception as error:
         report.add(name, "incomplete", str(error), time.monotonic() - started)
 
 
-def report_kube_linter(binary: Path, manifests: Path, report: Report) -> None:
+def report_kube_linter(
+    binary: Path,
+    manifests: Path,
+    report: Report,
+    inputs_complete: bool,
+    fixture_verified: bool,
+) -> None:
     started = time.monotonic()
     try:
-        process = run_command([str(binary), "lint", str(manifests)], timeout=900)
+        process = run_command(
+            [str(binary), "lint", "--fail-on-invalid-resource", str(manifests)], timeout=900
+        )
         print_output("KubeLinter findings", process.stdout)
         rules, files = finding_breakdown(process.stdout, manifests)
+        input_files, input_objects = count_manifest_objects(manifests)
         for check, count in sorted(rules.items()):
             print(f"KubeLinter rule {check}: {count}")
         for filename, count in sorted(files.items()):
             print(f"KubeLinter file {filename}: {count}")
         match = re.search(r"found\s+(\d+)\s+lint errors?", process.stdout, re.IGNORECASE)
-        if process.returncode and not match:
-            report.add("KubeLinter", "incomplete", f"tool exited {process.returncode} without a findings summary", time.monotonic() - started)
+        rejection_messages = kube_linter_rejection_messages(process.stdout)
+        for message in rejection_messages:
+            print(f"KubeLinter rejected/parse diagnostic: {message}")
+        print(f"KubeLinter: input coverage: {input_objects} Kubernetes object(s) in {input_files} file(s)")
+        if not input_files or not input_objects:
+            state = "incomplete"
+            detail = "no rendered Kubernetes objects were supplied to KubeLinter"
+        elif not match:
+            state = "incomplete"
+            diagnostic_count = len(rejection_messages)
+            detail = (
+                f"tool exited {process.returncode} without a findings summary after "
+                f"{diagnostic_count} parse/rejection diagnostic(s); input was "
+                f"{input_objects} object(s) in {input_files} file(s), but rejected object count is unavailable"
+            )
         else:
             count = int(match.group(1)) if match else 0
-            state = "findings" if count else "clean"
-            report.add("KubeLinter", state, f"{count} finding(s) across {len(files)} file(s) on component renders", time.monotonic() - started)
+            if process.returncode not in (0, 1) or (process.returncode == 0 and count != 0) or (
+                process.returncode == 1 and count == 0
+            ):
+                state = "incomplete"
+                detail = f"KubeLinter exited {process.returncode} after reporting {count} lint finding(s)"
+            else:
+                state = "findings" if count else "clean"
+                detail = (
+                    f"{count} finding(s) in {input_objects} input object(s) across {input_files} file(s)"
+                )
+        if not inputs_complete or not fixture_verified:
+            state = "incomplete"
+            detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + (
+                "one or more expected component renders are missing" if not inputs_complete
+                else "the KubeLinter known-bad fixture did not verify rule detection"
+            )
+        report.add("KubeLinter", state, detail, time.monotonic() - started)
     except Exception as error:
         report.add("KubeLinter", "incomplete", str(error), time.monotonic() - started)
 
 
-def report_checkov(engine: str, manifests: Path, report: Report) -> None:
+def report_checkov(
+    engine: str,
+    manifests: Path,
+    report: Report,
+    inputs_complete: bool,
+    fixture_verified: bool,
+) -> None:
     started = time.monotonic()
     try:
         command, env = container_command(engine, ["run", "--rm", CHECKOV_IMAGE, "--version"])
@@ -766,6 +1049,8 @@ def report_checkov(engine: str, manifests: Path, report: Report) -> None:
         for filename, count in sorted(files.items()):
             print(f"Checkov file {filename}: {count}")
         results = data.get("results", {})
+        input_files, input_objects = count_manifest_objects(manifests)
+        print(f"Checkov: input coverage: {input_objects} Kubernetes object(s) in {input_files} file(s)")
         parsing_errors = data.get("parsing_errors", [])
         if isinstance(results, dict):
             parsing_errors = parsing_errors or results.get("parsing_errors", [])
@@ -774,28 +1059,49 @@ def report_checkov(engine: str, manifests: Path, report: Report) -> None:
         if not valid_checkov_report(data):
             state = "incomplete"
             detail = "Checkov output was missing the expected findings report"
+        elif not input_files or not input_objects:
+            state = "incomplete"
+            detail = "no rendered Kubernetes objects were supplied to Checkov"
         elif parsing_errors:
             state = "incomplete"
-            detail = f"{len(failures)} finding(s), {len(parsing_errors)} parsing error(s)"
+            detail = (
+                f"{len(failures)} finding(s), {len(parsing_errors)} parsing/rejection error(s) "
+                f"among {input_objects} input object(s) in {input_files} file(s)"
+            )
         elif failures:
             state = "findings"
-            detail = f"{len(failures)} finding(s) across {len(files)} file(s) on the same component renders as KubeLinter"
+            detail = (
+                f"{len(failures)} finding(s) across {len(files)} file(s); "
+                f"{input_objects} input object(s) in {input_files} file(s), same corpus as KubeLinter"
+            )
         elif code:
             state = "incomplete"
             detail = f"Checkov exited {code} without failed checks"
         else:
             state = "clean"
-            detail = "0 failed checks on the same component renders as KubeLinter"
+            detail = f"0 failed checks on {input_objects} input object(s) across {input_files} file(s)"
+        if not inputs_complete or not fixture_verified:
+            state = "incomplete"
+            detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + (
+                "one or more expected component renders are missing" if not inputs_complete
+                else "the Checkov known-bad fixture did not verify policy detection"
+            )
         report.add("Checkov comparator", state, detail, time.monotonic() - started)
     except Exception as error:
         report.add("Checkov comparator", "incomplete", str(error), time.monotonic() - started)
 
 
-def render_and_scan(tools: dict[str, Path | str | None], scratch: Path, report: Report) -> None:
+def render_and_scan(
+    tools: dict[str, Path | str | None],
+    scratch: Path,
+    report: Report,
+    fixture_status: dict[str, bool],
+) -> None:
     helm = shutil.which("helm")
     manifests = scratch / "rendered"
     component_manifests = manifests / "components"
     renders_ok = True
+    component_renders_ok = True
 
     if not helm:
         report.add("Helm render", "incomplete", "Helm is not available on PATH")
@@ -803,7 +1109,8 @@ def render_and_scan(tools: dict[str, Path | str | None], scratch: Path, report: 
 
     started = time.monotonic()
     ui_chart = ROOT / "osac-ui/charts/ui"
-    lint = run_command([helm, "lint", str(ui_chart)], cwd=ROOT, timeout=300)
+    ui_values = ROOT / "tools/fixtures/osac-ui-chart-ci-values.yaml"
+    lint = run_command([helm, "lint", str(ui_chart), "--values", str(ui_values)], cwd=ROOT, timeout=300)
     print_output("direct osac-ui chart lint", lint.stdout)
     if lint.returncode:
         summary = re.search(r"\d+\s+chart\(s\) linted,\s*(\d+)\s+chart\(s\) failed", lint.stdout)
@@ -816,8 +1123,18 @@ def render_and_scan(tools: dict[str, Path | str | None], scratch: Path, report: 
         report.add("Direct osac-ui chart lint", state, detail, time.monotonic() - started)
     else:
         report.add("Direct osac-ui chart lint", "clean", "helm lint passed", time.monotonic() - started)
-    ui_rendered = render_chart(helm, ui_chart, "osac-ui", component_manifests / "osac-ui-ui.yaml")
+    ui_rendered = render_chart(
+        helm, ui_chart, "osac-ui", component_manifests / "osac-ui-ui.yaml", ui_values
+    )
+    report.add(
+        "Render osac-ui/charts/ui",
+        "clean" if ui_rendered else "incomplete",
+        "rendered with tools/fixtures/osac-ui-chart-ci-values.yaml, also used by helm lint" if ui_rendered
+        else "helm template failed or produced no resources",
+        time.monotonic() - started,
+    )
     renders_ok = renders_ok and ui_rendered
+    component_renders_ok = component_renders_ok and ui_rendered
 
     for component, chart, values_filename in COMPONENT_CHARTS:
         chart_dir = ROOT / component / "charts" / chart
@@ -825,21 +1142,42 @@ def render_and_scan(tools: dict[str, Path | str | None], scratch: Path, report: 
         slug = f"{component.replace('/', '-')}-{chart}"
         if not render_chart(helm, chart_dir, slug, component_manifests / f"{slug}.yaml", values):
             renders_ok = False
+            component_renders_ok = False
             report.add(f"Render {component}/{chart}", "incomplete", "helm template failed or produced no resources")
 
     installer_ok = render_installer(helm, manifests, report)
     renders_ok = renders_ok and installer_ok
     component_count = sum(1 for path in component_manifests.rglob("*.yaml") if path.is_file())
     installer_count = sum(1 for path in (manifests / "installer").rglob("*.yaml") if path.is_file())
+    component_files, component_objects = count_manifest_objects(component_manifests)
+    all_files, all_objects = count_manifest_objects(manifests)
     report.add(
         "Helm render set",
         "clean" if renders_ok else "incomplete",
-        f"{component_count} component/UI and {installer_count} installer render file(s) generated",
+        f"{component_count} component/UI and {installer_count} installer render file(s); "
+        f"{component_objects} component/UI and {all_objects} total Kubernetes object(s) "
+        f"in {component_files} and {all_files} file(s)",
         time.monotonic() - started,
     )
 
+    base_schema_fixtures_verified = all(
+        fixture_status.get(name, False)
+        for name in (
+            "Kubeconform Kubernetes",
+            "Kubeconform Kubernetes-to-OpenShift handoff",
+            "Kubeconform CRD",
+        )
+    )
+    openshift_fixtures_verified = base_schema_fixtures_verified and all(
+        fixture_status.get(name, False)
+        for name in (
+            "Kubeconform OpenShift",
+            "Kubeconform OpenShift Kubernetes fallback",
+        )
+    )
     schema_cache = scratch / "schema-cache"
     kubeconform = tools.get("kubeconform")
+    openshift_schema = tools.get("openshift_schema")
     if isinstance(kubeconform, Path) and any(manifests.rglob("*.yaml")):
         report_kubeconform(
             "Kubeconform Kubernetes 1.30",
@@ -849,30 +1187,49 @@ def render_and_scan(tools: dict[str, Path | str | None], scratch: Path, report: 
             "1.30.0",
             schema_cache,
             report,
-            KUBERNETES_HANDOFF_KINDS,
+            KUBERNETES_HANDOFF_GVKS,
+            inputs_complete=renders_ok,
+            fixture_verified=base_schema_fixtures_verified,
         )
-        report_kubeconform(
-            "Kubeconform OpenShift 4.17",
-            kubeconform,
-            manifests,
-            OPENSHIFT_SCHEMA,
-            "4.17.0",
-            schema_cache,
-            report,
-            fallback_schemas=(KUBERNETES_SCHEMA,),
-        )
+        if isinstance(openshift_schema, Path):
+            report_kubeconform(
+                "Kubeconform OpenShift 4.17",
+                kubeconform,
+                manifests,
+                openshift_schema_template(openshift_schema),
+                "4.17.0",
+                schema_cache,
+                report,
+                fallback_schemas=(OPENSHIFT_KUBERNETES_FALLBACK_SCHEMA,),
+                inputs_complete=renders_ok,
+                fixture_verified=openshift_fixtures_verified,
+            )
+        else:
+            report.add("Kubeconform OpenShift 4.17", "incomplete", "digest-pinned OpenShift schemas are unavailable")
     else:
         report.add("Kubeconform", "incomplete", "pinned kubeconform is unavailable or no Helm renders were produced")
 
     kube_linter = tools.get("kube-linter")
     if isinstance(kube_linter, Path) and any(component_manifests.rglob("*.yaml")):
-        report_kube_linter(kube_linter, component_manifests, report)
+        report_kube_linter(
+            kube_linter,
+            component_manifests,
+            report,
+            component_renders_ok,
+            fixture_status.get("kube-linter", False),
+        )
     else:
         report.add("KubeLinter", "incomplete", "pinned KubeLinter is unavailable or no component renders were produced")
 
     engine = tools.get("checkov_engine")
     if isinstance(engine, str) and any(component_manifests.rglob("*.yaml")):
-        report_checkov(engine, component_manifests, report)
+        report_checkov(
+            engine,
+            component_manifests,
+            report,
+            component_renders_ok,
+            fixture_status.get("checkov", False),
+        )
     else:
         report.add("Checkov comparator", "incomplete", "pinned Checkov image engine is unavailable or no component renders were produced")
 
@@ -890,10 +1247,19 @@ def main() -> int:
     cache.mkdir(parents=True, exist_ok=True)
     summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"]) if os.environ.get("GITHUB_STEP_SUMMARY") else None
     report = Report(summary_path)
+    checkout_sha = os.environ.get("GITHUB_SHA", "")
+    checkout_ref = os.environ.get("GITHUB_REF", "local")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", checkout_sha):
+        identity = run_command(["git", "rev-parse", "HEAD"], cwd=ROOT, timeout=30)
+        checkout_sha = identity.stdout.strip() if identity.returncode == 0 else ""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", checkout_sha):
+        report.add("Checkout identity", "clean", f"ref={checkout_ref}; sha={checkout_sha.lower()}")
+    else:
+        report.add("Checkout identity", "incomplete", "could not determine the full checkout SHA")
     tools = install_tools(cache, report)
     fixture_status = fixture_checks(tools, cache, cache / "schema-cache", report)
     if not args.self_test_only:
-        render_and_scan(tools, cache / f"run-{int(time.time())}", report)
+        render_and_scan(tools, cache / f"run-{int(time.time())}", report, fixture_status)
     for scanner, passed in fixture_status.items():
         if not passed:
             report.add(f"{scanner} fixture gate", "incomplete", "actual known-bad detection was not verified")

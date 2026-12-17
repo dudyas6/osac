@@ -1,0 +1,13 @@
+# Render-only values used by the advisory chart checks. The referenced
+# ConfigMaps are not created by this chart; their names satisfy the required
+# volume references without coupling validation to a cluster.
+auth:
+  oidcIssuerURL: https://identity.example.com/realms/osac
+  certs:
+    caBundle:
+      configMap: osac-auth-ca-bundle
+api:
+  fulfillment:
+    certs:
+      caBundle:
+        configMap: osac-api-ca-bundle
