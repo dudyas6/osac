@@ -55,6 +55,9 @@ provide the detailed cross-component reference. Also in this directory:
 - [agent-context/](agent-context/README.md) — maintained networking decisions,
   installer/Wizard integration, feature dimensions, and review expectations,
   routed from `AGENTS.md` for every coding agent.
+- [testing/ci-linting.md](testing/ci-linting.md) — scope, local commands, pins,
+  and report-only baselines for CI linters, rendered chart schemas, and workload
+  scanner pilots.
 - [codex-getting-started.md](codex-getting-started.md) — onboarding OpenAI
   Codex against an OSAC checkout (install, `/import`, permissions, hook trust,
   MCP, and workflow differences).

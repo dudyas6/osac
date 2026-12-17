@@ -1,0 +1,266 @@
+# Advisory CI quality checks
+
+The existing `CI` check runs three repository-wide static checks in the
+`pre-commit` workflow. They are report-only during OSAC-8745 baseline cleanup:
+findings are printed in the workflow logs and summarized in the job summary,
+but do not fail `CI`. Setup or scan errors are reported as incomplete and also
+do not fail `CI`.
+
+## Scope and exclusions
+
+| Check | Inputs | Configuration |
+|---|---|---|
+| ShellCheck | Tracked first-party shell files, including scripts with shell shebangs and installer/dev/test scripts | `--severity=warning`; findings below warning are omitted |
+| actionlint | Every tracked `.yml` and `.yaml` workflow under `.github/workflows/` | Pinned ShellCheck is passed explicitly, so inline workflow shell is checked |
+| Hadolint | Every tracked first-party file named `Containerfile` or `Containerfile.*`, including installer chart, dev, and test builds | Pinned release defaults; all reported levels are retained |
+
+Vendored or generated inputs are excluded: `osac-aap/vendor/`,
+`osac-aap/charts/`, and
+`osac-aap/execution-environment/ansible-builder-scripts/`. Hadolint scans
+first-party installer build files under `osac-installer/charts/`; the root
+`.pre-commit-config.yaml` exclusion keeps chart sources out of general hooks
+while allowing `Containerfile` and `Containerfile.*` paths through. There are
+no linter suppressions or rule allowlists in this advisory setup.
+
+## Pins and local commands
+
+`tools/advisory-linters.py` uses Python 3 and Git. Its first run needs network
+access to download the Linux x86_64 release assets. It verifies the pinned
+SHA-256 digests, verifies extracted binary digests, and checks each tool's
+reported version. Binaries are cached under
+`${RUNNER_TEMP:-/tmp}/osac-advisory-linters`.
+
+| Tool | Pinned release asset | Release asset SHA-256 |
+|---|---|---|
+| ShellCheck `0.11.0` | [Linux x86_64 tarball](https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz) | `8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198` |
+| actionlint `1.7.12` | [Linux amd64 tarball](https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz) | `8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8` |
+| Hadolint `2.16.1` | [Linux x86_64 binary](https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64) | `a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244` |
+
+From the repository root on Linux x86_64, run the same command used by CI:
+
+```bash
+python3 tools/advisory-linters.py
+```
+
+The runner first checks clean and known-bad temporary fixtures, then scans all
+tracked inputs in scope. To run only the fixture checks:
+
+```bash
+python3 tools/advisory-linters.py --self-test-only
+```
+
+Findings do not produce a failing exit status. Setup, fixture, or scan failures
+do; the CI step uses `continue-on-error` and the summary labels these cases
+`INCOMPLETE`, so they remain visible without blocking merges.
+
+## Initial baseline
+
+Captured from `origin/main` at
+`488497630407d356479f0dfe26b444436ea04b09` on 2026-12-17, using the pins above
+on Linux x86_64. Durations measure the scans only, excluding downloads and
+fixture checks.
+
+| Tool | Inputs | Findings | Files with findings | Scan time |
+|---|---:|---:|---:|---:|
+| ShellCheck | 107 | 33 | 21 | 19.949s |
+| actionlint | 68 | 52 | 7 | 5.680s |
+| Hadolint | 17 | 43 | 16 | 0.450s |
+
+The ShellCheck rerun found 33 findings in 21 files; Jira's initial estimate was
+28 findings in 16 files. This document records the fresh scan at the SHA above.
+The per-finding output remains available in CI logs, and every run reports its
+own counts and timing.
+
+### ShellCheck baseline breakdown
+
+By rule:
+
+| Rule | Findings |
+|---|---:|
+| SC1007 | 8 |
+| SC1090 | 1 |
+| SC2034 | 13 |
+| SC2088 | 1 |
+| SC2128 | 2 |
+| SC2148 | 1 |
+| SC2155 | 2 |
+| SC2164 | 1 |
+| SC2174 | 1 |
+| SC2178 | 1 |
+| SC2188 | 2 |
+
+By file:
+
+| File | Findings |
+|---|---:|
+| `osac-aap/tests/integration/release_manifest_urls.sh` | 4 |
+| `osac-aap/tests/integration/run_tests.sh` | 1 |
+| `osac-aap/tests/integration/setup_test_env.sh` | 1 |
+| `osac-installer/charts/osac-devstack/files/configure-awx.sh` | 1 |
+| `osac-installer/charts/osac-devstack/files/install-virt.sh` | 1 |
+| `osac-installer/charts/osac-infra/files/hooks/ensure-mcp-exchange-secret.sh` | 1 |
+| `osac-installer/scripts/dev-full/install-awx.sh` | 2 |
+| `osac-installer/scripts/dev-full/install-virt-node-setup.sh` | 1 |
+| `osac-installer/scripts/dev-full/install-virt.sh` | 1 |
+| `osac-installer/scripts/dev-full/kind-load-image.sh` | 1 |
+| `osac-installer/scripts/dev-full/kind-runtime.sh` | 2 |
+| `osac-installer/scripts/nightly-charts.sh` | 1 |
+| `osac-installer/scripts/oc.sh` | 1 |
+| `osac-installer/scripts/test-bmf-handoff.sh` | 3 |
+| `osac-installer/scripts/test-fulfillment-auth.sh` | 3 |
+| `osac-installer/scripts/test-ingress-driver-offline.sh` | 1 |
+| `osac-installer/scripts/test-input-validation.sh` | 3 |
+| `tests/e2e/maas/test-demo-env-safety.sh` | 1 |
+| `tools/common.sh` | 2 |
+| `tools/my-dashboard.sh` | 1 |
+| `tools/test/statusline-osac-ai-skills-smoke.sh` | 1 |
+
+### actionlint baseline breakdown
+
+By check kind:
+
+| Kind | Findings |
+|---|---:|
+| action | 7 |
+| expression | 1 |
+| runner-label | 17 |
+| shellcheck | 26 |
+| syntax-check | 1 |
+
+By file:
+
+| File | Findings |
+|---|---:|
+| `.github/workflows/check-pull-request.yaml` | 1 |
+| `.github/workflows/flake-report.yml` | 1 |
+| `.github/workflows/graphify-brain-refresh.yaml` | 1 |
+| `.github/workflows/osac-build-and-publish.yaml` | 35 |
+| `.github/workflows/osac-promote-to-prod.yaml` | 6 |
+| `.github/workflows/publish-image.yaml` | 1 |
+| `.github/workflows/tests.yml` | 7 |
+
+### Hadolint baseline breakdown
+
+By rule:
+
+| Rule | Findings |
+|---|---:|
+| DL3002 | 4 |
+| DL3003 | 13 |
+| DL3007 | 4 |
+| DL3008 | 2 |
+| DL3015 | 1 |
+| DL3040 | 1 |
+| DL3041 | 5 |
+| DL3045 | 1 |
+| DL3059 | 6 |
+| DL3062 | 1 |
+| DL4006 | 3 |
+| SC2016 | 1 |
+| SC3014 | 1 |
+
+By file:
+
+| File | Findings |
+|---|---:|
+| `bare-metal-fulfillment-operator/Containerfile` | 1 |
+| `fulfillment-service/Containerfile` | 3 |
+| `osac-aap/Containerfile` | 11 |
+| `osac-csi-driver/Containerfile` | 1 |
+| `osac-installer/charts/osac-devstack/Containerfile.cli-tools` | 3 |
+| `osac-installer/scripts/dev-full/Containerfile.arm64-cli` | 3 |
+| `osac-installer/scripts/dev-full/Containerfile.fedora-arm64` | 2 |
+| `osac-installer/scripts/dev-full/Containerfile.topolvm-lvmd` | 1 |
+| `osac-metering/adapters/Containerfile.echo-adapter` | 2 |
+| `osac-metering/adapters/Containerfile.m360-adapter` | 2 |
+| `osac-metering/metering-service/Containerfile` | 2 |
+| `osac-operator/Containerfile` | 1 |
+| `osac-ui/Containerfile` | 3 |
+| `osac-ui/apps/e2e-tests/container/Containerfile` | 4 |
+| `tests/conformance/Containerfile` | 3 |
+| `tests/integration/caas/Containerfile` | 1 |
+
+## Helm schemas and workload scanners
+
+These checks run in the existing path-scoped `Helm` workflow, inside the
+current required `CI` result. They report findings and timings but do not
+change the merge decision. Existing Helm versions and installer admission and
+integration coverage stay in place.
+
+The runner directly lints and renders `osac-ui/charts/ui`. It renders the
+component chart set already used by the Helm matrix, plus the installer CI
+values and environment profiles. Strict Kubeconform runs against both the
+Kubernetes 1.30 schema set and OpenShift 4.17 schemas, with an additional
+pinned CRD catalog. The Kubernetes pass explicitly hands `Route` and
+`SecurityContextConstraints` resources to the OpenShift pass; the OpenShift
+pass validates the complete render set, including those kinds, and falls back
+to the pinned Kubernetes schemas for standard resources. Every handoff is
+logged, and any other missing schema or scan error is reported as
+`INCOMPLETE`. Clean and known-bad fixtures exercise the Kubernetes, OpenShift,
+and CRD schemas separately. The KubeLinter and Checkov comparison scans receive
+the same rendered first-party component charts, including the UI chart. Their
+default rules are advisory only; there are no rule allowlists or suppressions.
+
+| Input or tool | Pin |
+|---|---|
+| Helm | `v3.22.0`, preserving the existing workflow pin |
+| Kubernetes schemas | `yannh/kubernetes-json-schema` commit `9680ca44334f09af1a899226a45d7ec49946998c`; Kubernetes `1.30.0` |
+| OpenShift schemas | `openshiftjsonschema.dev`, version `4.17.0` (the versioned `v4.17.0-standalone-strict` schema directory), followed by the pinned Kubernetes schemas for standard resources |
+| CRD schemas | `datreeio/CRDs-catalog` commit `d2e317b7e8745be8edec578f8fab731be1a4a345` |
+| Kubernetes-to-OpenShift handoff | `Route` and `SecurityContextConstraints` are skipped only by the Kubernetes pass and checked by the OpenShift pass |
+| Kubeconform | `0.8.0`; Linux amd64 release SHA-256 `9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883` |
+| KubeLinter | `0.8.3`; Linux release SHA-256 `618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1` |
+| Checkov | `3.4.14`; image `docker.io/bridgecrew/checkov@sha256:88a33c2e04916457842d798cba680a7e1aaaec265235a272e2308a68d94caaee` |
+
+The OpenShift schemas are community-maintained and explicitly disclaim Red Hat
+affiliation. They are selected by the supported OpenShift version. Kubeconform
+checks the Kubernetes 1.30 schema set independently and uses that same pinned
+set as the OpenShift pass's fallback for standard Kubernetes resources.
+
+On Linux x86_64, install Helm `v3.22.0`, Go/Make dependencies, and Docker or
+Podman. Prepare the same installer dependencies as CI, then run the checker:
+
+```bash
+make -C osac-installer helm-deps helm-infra-deps
+python3 tools/advisory-workload-checks.py
+```
+
+The command downloads and verifies Kubeconform and KubeLinter, and runs the
+pinned Checkov container. `--self-test-only` runs a clean and known-bad fixture
+through each scanner without rendering charts:
+
+```bash
+python3 tools/advisory-workload-checks.py --self-test-only
+```
+
+For protobuf compatibility, the path-scoped proto workflow runs
+`buf breaking` v1.50.0 on the generated `proto/public` API against the event's
+full base SHA (the pull request base or merge-group base). The job requires a
+40-character SHA and verifies clean and known-bad proto fixtures. Generated
+code drift remains a separate existing check. To run the comparison locally,
+replace `BASE_SHA` with the pull request's base commit:
+
+```bash
+BASE_SHA="$(git rev-parse origin/main)" # use the pull request's base SHA to match CI
+buf breaking proto --against ".git#ref=${BASE_SHA},subdir=proto" --path public
+```
+
+The CSI `make test` target uses the Go version from
+`osac-csi-driver/go.mod` (currently `1.27.4`) and is included as a path-scoped
+advisory entry beside the existing CSI Ginkgo suite:
+
+```bash
+make -C osac-csi-driver test
+```
+
+### Rendered workload baseline
+
+The first successful hosted run on this tooling change will record the fresh
+`main` schema, KubeLinter and Checkov counts and durations in the job summary
+and logs, including per-file and per-rule findings where the tool supplies
+them. A static baseline is not claimed here because this implementation
+environment has no Helm, Kubeconform or KubeLinter binary; failed downloads,
+missing dependencies, or missing schemas are labeled `INCOMPLETE`, not
+`clean`. KubeLinter and Checkov counts are shown side by side on identical
+rendered inputs; their rule sets are different, so their counts are a pilot
+comparison rather than equivalent severity scores.

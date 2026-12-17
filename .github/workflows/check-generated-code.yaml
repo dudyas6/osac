@@ -44,3 +44,110 @@ jobs:
           git status --porcelain -- proto/
           exit 1
         fi
+
+  advisory-public-api-breaking:
+    name: Advisory public API compatibility
+    runs-on: ubuntu-latest
+    # Baseline measurement only: keep this result inside the existing CI
+    # workflow and out of its merge decision.
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Set up Buf
+      id: buf
+      uses: bufbuild/buf-action@8c6a16e16f12ba20b6470afa9c2ba9b5ba8c97c3  # v1
+      with:
+        version: '1.50.0'
+        setup_only: true
+    - name: Compare public API to the event base SHA
+      if: always()
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      run: |
+        set -uo pipefail
+        if [[ "${{ steps.buf.outcome }}" != "success" ]]; then
+          echo "**State: INCOMPLETE** — Buf setup did not complete." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::INCOMPLETE: Buf setup failed."
+          exit 0
+        fi
+        if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "**State: INCOMPLETE** — the event did not provide a full base SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::INCOMPLETE: no explicit base SHA was available."
+          exit 0
+        fi
+
+        # Verify Buf accepts a clean API and identifies an intentional field
+        # type change before trusting the repository comparison.
+        if ! fixture_dir=$(mktemp -d); then
+          echo "**Fixture state: INCOMPLETE** — could not create temporary Buf fixtures." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::INCOMPLETE: could not create fixture directory."
+          exit 0
+        fi
+        trap 'rm -rf "${fixture_dir}"' EXIT
+        for tree in base clean bad; do
+          mkdir -p "${fixture_dir}/${tree}"
+          cat > "${fixture_dir}/${tree}/buf.yaml" <<'YAML'
+        version: v2
+        modules:
+          - path: .
+        breaking:
+          use:
+            - FILE
+        YAML
+          cat > "${fixture_dir}/${tree}/sample.proto" <<'PROTO'
+        syntax = "proto3";
+        package advisory.fixture.v1;
+        message Sample {
+          string id = 1;
+        }
+        PROTO
+        done
+        sed -i 's/string id/int32 id/' "${fixture_dir}/bad/sample.proto"
+        fixture_ok=true
+        if ! buf breaking "${fixture_dir}/clean" --against "${fixture_dir}/base" --error-format=json > "${fixture_dir}/clean.json" 2>&1; then
+          fixture_ok=false
+        fi
+        if buf breaking "${fixture_dir}/bad" --against "${fixture_dir}/base" --error-format=json > "${fixture_dir}/bad.json" 2>&1; then
+          fixture_ok=false
+        elif ! jq -se 'length > 0 and all(.[]; has("type") and has("path"))' "${fixture_dir}/bad.json" >/dev/null; then
+          fixture_ok=false
+        fi
+        echo "Buf clean fixture output:"
+        cat "${fixture_dir}/clean.json"
+        echo "Buf known-bad fixture output:"
+        cat "${fixture_dir}/bad.json"
+        if [[ "${fixture_ok}" != true ]]; then
+          echo "**Fixture state: INCOMPLETE** — Buf did not accept the clean sample and flag the intentional field type change." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::INCOMPLETE: fixture behavior was not verified."
+        else
+          echo "**Fixture state: verified** — clean sample accepted; intentional field type change detected." >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "Comparing public protobuf API against ${BASE_SHA}."
+        started=$SECONDS
+        output="${fixture_dir}/public-breaking.json"
+        if buf breaking proto \
+          --against ".git#ref=${BASE_SHA},subdir=proto" \
+          --path public \
+          --error-format=json > "${output}" 2>&1; then
+          status=0
+        else
+          status=$?
+        fi
+        elapsed=$((SECONDS - started))
+        cat "${output}"
+        if [[ "${status}" == 0 ]]; then
+          echo "**State: clean** — no public API breaking changes against ${BASE_SHA} (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
+        elif jq -se 'length > 0 and all(.[]; has("type") and has("path"))' "${output}" >/dev/null; then
+          count=$(jq -s 'length' "${output}")
+          echo "**State: FINDINGS** — ${count} public API breaking change(s) against ${BASE_SHA} (${elapsed}s); inspect this step's log. Advisory only." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::${count} public API compatibility finding(s); advisory only."
+        else
+          echo "**State: INCOMPLETE** — buf breaking exited ${status} without a parseable violations report (${elapsed}s)." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=advisory-buf-breaking::INCOMPLETE: inspect setup and command output."
+        fi

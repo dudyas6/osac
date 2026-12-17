@@ -295,3 +295,8 @@ jobs:
               --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.example.com/realms/osac
           fi
         done
+
+    - name: Advisory rendered-manifest checks
+      if: always()
+      continue-on-error: true
+      run: python3 tools/advisory-workload-checks.py
