@@ -218,7 +218,7 @@ allowlists or suppressions.
 | Input or tool | Pin |
 |---|---|
 | Helm | `v3.22.0`, preserving the existing workflow pin |
-| Kubernetes schemas | `yannh/kubernetes-json-schema` commit `9680ca44334f09af1a899226a45d7ec49946998c`; Kubernetes `1.30.0` |
+| Kubernetes schemas | `yannh/kubernetes-json-schema` commit `9680ca44334f09af1a899226a45d7ec49946998c`; Kubernetes `1.30.0`; OpenShift fallback path `v1.30.0-standalone-strict` |
 | OpenShift schemas | `openshiftjsonschema.dev` `v4.17.0-standalone-strict`; `route-route-v1.json` SHA-256 `0fc3a2b26268d6e9e9a9ef36823a15cb30b58f4cb9286232d20cb4c83b7d8f63`; `securitycontextconstraints-security-v1.json` SHA-256 `39b5b6babdd2294a7c5f5d657561b3c736e4d428c702fa75ca70dc9da3acc06b` |
 | CRD schemas | `datreeio/CRDs-catalog` commit `d2e317b7e8745be8edec578f8fab731be1a4a345` |
 | Kubernetes-to-OpenShift handoff | exact `route.openshift.io/v1/Route` and `security.openshift.io/v1/SecurityContextConstraints` GVKs are skipped only by the Kubernetes pass and checked by the OpenShift pass |

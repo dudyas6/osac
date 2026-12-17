@@ -320,7 +320,7 @@ helm-osac-installer:
 
 # Runs only the advisory workload render job in the existing Helm workflow.
 advisory-workload-checks:
-  - 'tools/advisory-workload-checks.py'
+  - '{tools/advisory-workload-checks.py,tools/fixtures/osac-ui-chart-ci-values.yaml}'
 
 # Gates check-generated-code.yaml.
 proto-check:

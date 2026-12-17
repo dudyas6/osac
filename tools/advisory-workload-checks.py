@@ -48,7 +48,7 @@ KUBERNETES_SCHEMA = (
 OPENSHIFT_KUBERNETES_FALLBACK_SCHEMA = (
     "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/"
     "9680ca44334f09af1a899226a45d7ec49946998c/"
-    "1.30.0-standalone-strict/{{.ResourceKind}}{{.KindSuffix}}.json"
+    "v1.30.0-standalone-strict/{{.ResourceKind}}{{.KindSuffix}}.json"
 )
 CRD_SCHEMA = (
     "https://raw.githubusercontent.com/datreeio/CRDs-catalog/"
