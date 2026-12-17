@@ -21,8 +21,9 @@ or this guide changes. It:
 - Runs KubeLinter v0.8.3 and the pinned Checkov 3.4.14 image against the same component/UI render directory. Both
   default rule bundles remain report-only; malformed or duplicate-key input makes both scanner results `INCOMPLETE`.
 - Runs clean and known-bad fixtures for Helm lint, Kubernetes, OpenShift, CRD, the Kubernetes-to-OpenShift handoff,
-  KubeLinter, and Checkov. A duplicate-key fixture verifies that Checkov's otherwise-clean result becomes
-  `INCOMPLETE`; a failed fixture marks the scan `INCOMPLETE`.
+  KubeLinter, and Checkov. Duplicate-key and graph-dropped Checkov fixtures pass the real preflight and coverage
+  results through the production report function and verify it reports `INCOMPLETE`; a failed fixture also marks the
+  scan `INCOMPLETE`.
 
 The existing required Helm lint and admission/integration coverage are unchanged; these report-only scanners do not
 replace or alter them. No schema is globally skipped. Kubeconform's verbose empty YAML-document records are excluded

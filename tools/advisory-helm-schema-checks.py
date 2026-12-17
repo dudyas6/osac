@@ -873,6 +873,26 @@ def run_workload_fixtures(
     if checkov_engine:
         started = time.monotonic()
         try:
+            def production_report_is_incomplete(
+                fixture_name: str,
+                manifests: Path,
+                preflight_complete: bool,
+                scan_result: tuple[int, dict[str, Any], dict[str, Any], list[str]],
+            ) -> bool:
+                fixture_report = Report(None)
+                report_checkov(
+                    checkov_engine,
+                    manifests,
+                    fixture_report,
+                    inputs_complete=True,
+                    input_preflight_complete=preflight_complete,
+                    fixture_verified=True,
+                    scan_result=scan_result,
+                )
+                state = fixture_report.items[-1]["state"] if fixture_report.items else "missing"
+                print(f"{fixture_name} production report state: {state.upper()}")
+                return state == "incomplete"
+
             clean_rc, clean_data, clean_coverage, clean_skips = run_checkov(checkov_engine, clean.parent)
             deployment = write_fixture(
                 scratch / "checkov-deployment",
@@ -890,11 +910,14 @@ def run_workload_fixtures(
             generated = write_fixture(
                 scratch / "checkov-generated-name",
                 "generated-configmap.yaml",
-                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  generateName: advisory-generated-fixture-\n",
+                CLEAN_CONFIGMAP
+                + "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n"
+                "  generateName: advisory-generated-fixture-\n",
             )
             generated_rc, generated_data, generated_coverage, generated_skips = run_checkov(
                 checkov_engine, generated.parent
             )
+            generated_preflight_files, generated_preflight_issues = preflight_manifest_tree(generated.parent)
             duplicate = write_fixture(
                 scratch / "checkov-duplicate-keys",
                 "configmap.yaml",
@@ -950,16 +973,21 @@ def run_workload_fixtures(
             graph_drop_incomplete = (
                 generated_rc == 0
                 and not generated_skips
-                and (
-                    not valid_checkov_report(generated_data)
-                    or generated_data["summary"]["resource_count"] == 0
-                )
-                and generated_coverage["expected"] == generated_coverage["matched"] == 1
-                and generated_coverage["graph_expected"] == 1
-                and generated_coverage["graph_matched"] == 0
-                and len(generated_coverage["graph_missing"]) == 1
+                and valid_checkov_report(generated_data)
                 and not checkov_failures(generated_data)
+                and generated_data["summary"]["resource_count"] == generated_coverage["graph_resource_count"] == 1
+                and generated_coverage["expected"] == generated_coverage["matched"] == 2
+                and generated_coverage["graph_expected"] == 2
+                and generated_coverage["graph_matched"] == 1
+                and len(generated_coverage["graph_missing"]) == 1
                 and not complete_checkov_coverage(generated_coverage)
+            )
+            generated_preflight_complete = generated_preflight_files > 0 and not generated_preflight_issues
+            graph_drop_report_incomplete = generated_preflight_complete and production_report_is_incomplete(
+                "Checkov graph-dropped input",
+                generated.parent,
+                generated_preflight_complete,
+                (generated_rc, generated_data, generated_coverage, generated_skips),
             )
             duplicate_collapsed_cleanly = (
                 duplicate_rc == 0
@@ -973,31 +1001,35 @@ def run_workload_fixtures(
             duplicate_preflight_rejected = duplicate_files == 1 and any(
                 "duplicate YAML key 'name'" in issue for issue in duplicate_issues
             )
-            duplicate_incomplete = checkov_scan_state(
-                duplicate_rc,
-                duplicate_data,
-                duplicate_coverage,
-                duplicate_skips,
-                inputs_complete=True,
-                fixture_verified=True,
-                input_preflight_complete=False,
-            ) == "incomplete"
-            duplicate_verified = (
-                duplicate_preflight_rejected and duplicate_collapsed_cleanly and duplicate_incomplete
+            duplicate_preflight_complete = duplicate_files > 0 and not duplicate_issues
+            duplicate_report_incomplete = production_report_is_incomplete(
+                "Checkov duplicate-key input",
+                duplicate.parent,
+                duplicate_preflight_complete,
+                (duplicate_rc, duplicate_data, duplicate_coverage, duplicate_skips),
             )
-            statuses["checkov"] = clean_verified and bad_verified and mixed_incomplete and graph_drop_incomplete
+            duplicate_verified = (
+                duplicate_preflight_rejected
+                and duplicate_collapsed_cleanly
+                and not duplicate_preflight_complete
+                and duplicate_report_incomplete
+            )
+            statuses["checkov"] = (
+                clean_verified and bad_verified and mixed_incomplete and graph_drop_incomplete
+                and graph_drop_report_incomplete
+            )
             statuses["checkov duplicate-key preflight"] = duplicate_verified
             report.add(
                 "Checkov fixtures",
                 "clean" if statuses["checkov"] else "incomplete",
-                "clean, findings, rejected-input, and graph-dropped behavior verified"
-                if statuses["checkov"] else "one or more Checkov coverage fixture expectations failed",
+                "clean, findings, rejected-input, and graph-dropped coverage reached the expected production report states"
+                if statuses["checkov"] else "one or more Checkov coverage/report fixture expectations failed",
                 time.monotonic() - started,
             )
             report.add(
                 "Checkov duplicate-key preflight fixture",
                 "clean" if duplicate_verified else "incomplete",
-                "preflight rejected the duplicate key and kept Checkov's otherwise-clean report incomplete"
+                "the production comparator reported INCOMPLETE from the real preflight result while Checkov returned an otherwise-clean scan"
                 if duplicate_verified else "duplicate-key fixture did not prove incomplete status",
                 time.monotonic() - started,
             )
@@ -1217,10 +1249,11 @@ def report_checkov(
     inputs_complete: bool,
     input_preflight_complete: bool,
     fixture_verified: bool,
+    scan_result: tuple[int, dict[str, Any], dict[str, Any], list[str]] | None = None,
 ) -> None:
     started = time.monotonic()
     try:
-        code, data, coverage, loader_skips = run_checkov(engine, manifests)
+        code, data, coverage, loader_skips = scan_result or run_checkov(engine, manifests)
         failures = checkov_failures(data)
         print(f"--- Checkov findings ({len(failures)}) ---")
         for item in failures:
