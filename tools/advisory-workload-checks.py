@@ -342,7 +342,10 @@ def complete_checkov_coverage(coverage: dict[str, Any]) -> bool:
     return (
         coverage["expected"] > 0
         and coverage["expected"] == coverage["matched"]
+        and coverage["graph_expected"] > 0
+        and coverage["graph_expected"] == coverage["graph_matched"]
         and not any(coverage[key] for key in ("missing", "unexpected", "rejected"))
+        and not any(coverage[key] for key in ("graph_missing", "unsupported"))
     )
 
 
@@ -830,13 +833,34 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             )
             write_fixture(mixed.parent, "rejected.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata: [\n")
             _, mixed_data, mixed_coverage, _ = run_checkov(engine, mixed.parent)
+            generated = write_fixture(
+                fixtures / "checkov-generated-name", "generated-configmap.yaml",
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  generateName: advisory-generated-fixture-\n",
+            )
+            generated_rc, generated_data, generated_coverage, generated_skips = run_checkov(engine, generated.parent)
             print_output("Checkov clean fixture", json.dumps(clean_data.get("summary", {}), indent=2))
             print_output("Checkov Deployment findings fixture", json.dumps(bad_data.get("summary", {}), indent=2))
             for finding in checkov_failures(bad_data):
                 print(f"Checkov Deployment fixture: {finding['check_id']} ({finding['resource']})")
             print_output("Checkov mixed-input coverage fixture", json.dumps(mixed_coverage, indent=2))
+            print_output("Checkov graph-dropped input fixture", json.dumps(generated_coverage, indent=2))
+            print_output("Checkov graph-dropped input report", json.dumps(generated_data.get("summary", {}), indent=2))
             clean_failed = checkov_failures(clean_data)
             bad_failed = checkov_failures(bad_data)
+            generated_incomplete = (
+                generated_rc == 0
+                and not generated_skips
+                and (
+                    not valid_checkov_report(generated_data)
+                    or generated_data["summary"]["resource_count"] == 0
+                )
+                and generated_coverage["expected"] == generated_coverage["matched"] == 1
+                and generated_coverage["graph_expected"] == 1
+                and generated_coverage["graph_matched"] == 0
+                and len(generated_coverage["graph_missing"]) == 1
+                and not checkov_failures(generated_data)
+                and not complete_checkov_coverage(generated_coverage)
+            )
             passed = (
                 clean_rc == 0
                 and bad_rc == 1
@@ -845,12 +869,17 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
                 and not (clean_skips or bad_skips)
                 and all(data["summary"]["parsing_errors"] == 0 for data in (clean_data, bad_data))
                 and all(complete_checkov_coverage(item) for item in (clean_coverage, bad_coverage))
+                and all(
+                    coverage["graph_resource_count"] == data["summary"]["resource_count"]
+                    for coverage, data in ((clean_coverage, clean_data), (bad_coverage, bad_data))
+                )
                 and bad_data["summary"]["resource_count"] > bad_coverage["matched"] == 1
                 and valid_checkov_report(mixed_data)
                 and mixed_coverage["matched"] == 1
                 and len(mixed_coverage["missing"]) == 1
                 and bool(mixed_coverage["rejected"])
                 and not complete_checkov_coverage(mixed_coverage)
+                and generated_incomplete
                 and not clean_failed
                 and bool(bad_failed)
             )
@@ -858,8 +887,15 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             report.add(
                 "Checkov fixtures",
                 "clean" if passed else "incomplete",
-                "clean manifest and Deployment identities matched; mixed input was incomplete"
+                "clean manifest and Deployment roots matched; mixed and graph-dropped inputs were incomplete"
                 if passed else "fixture expectations were not met",
+                time.monotonic() - started,
+            )
+            report.add(
+                "Checkov graph-dropped input fixture",
+                "clean" if generated_incomplete else "incomplete",
+                "loader-accepted generateName ConfigMap was dropped from the graph and correctly marked incomplete"
+                if generated_incomplete else "loader-accepted generateName ConfigMap was not reported incomplete",
                 time.monotonic() - started,
             )
         except Exception as error:
@@ -1132,16 +1168,27 @@ def report_checkov(
             detail = (
                 f"{len(failures)} finding(s) across {len(files)} file(s); "
                 f"{coverage['matched']} of {coverage['expected']} readable input manifest(s) matched; "
-                f"{data['summary']['resource_count']} graph resource(s); "
+                f"{coverage['graph_matched']} of {coverage['graph_expected']} source resource(s) survived "
+                "Checkov graph filtering; "
+                f"{data['summary']['resource_count']} graph resource(s) in Checkov's report "
+                f"and {coverage['graph_resource_count']} in the coverage graph; "
                 f"{len(coverage['missing'])} missing, {len(coverage['unexpected'])} unexpected, "
-                f"{len(coverage['rejected'])} rejected input file(s); "
+                f"{len(coverage['rejected'])} rejected input file(s), "
+                f"{len(coverage['graph_missing'])} missing after graph filtering, "
+                f"{len(coverage['unsupported'])} unsupported input(s); "
                 f"{len(parsing_errors)} parsing error(s), {len(loader_skips)} Kubernetes loader skip warning(s)"
             )
-            if complete_checkov_coverage(coverage) and not (parsing_errors or loader_skips):
+            if (
+                complete_checkov_coverage(coverage)
+                and coverage["graph_resource_count"] == data["summary"]["resource_count"]
+                and not (parsing_errors or loader_skips)
+            ):
                 if code == (1 if failures else 0):
                     state = "findings" if failures else "clean"
                 else:
                     detail += f"; unexpected exit status {code}"
+            elif coverage["graph_resource_count"] != data["summary"]["resource_count"]:
+                detail += "; Checkov report resource count did not match graph coverage"
         if not inputs_complete or not fixture_verified:
             state = "incomplete"
             detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + (

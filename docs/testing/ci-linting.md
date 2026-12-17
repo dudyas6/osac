@@ -210,13 +210,16 @@ object counts for each scanner. KubeLinter runs with
 `--fail-on-invalid-resource`. A load failure makes the scan `INCOMPLETE` even
 when it also reports policy findings. Checkov coverage matches the original
 manifest identities against its loader output by file, API version, kind,
-namespace, and name. The graph resource count is reported separately because a
-Deployment can contribute a Pod template as well. Missing manifests, parser
-errors, and loader skip warnings make the report `INCOMPLETE`. Fixtures cover
-a Deployment and a mix of accepted and rejected inputs. Failed behavior
-fixtures or missing expected renders also make
-the corresponding scan `INCOMPLETE`, even if the observed partial output has
-zero findings. The default rule bundles remain advisory; there are no rule
+namespace, and name. It also builds the pinned Kubernetes graph and matches
+source resource roots after graph filtering; nested Pod vertices from a
+Deployment are counted separately. Loader-accepted resources dropped by the
+graph builder, such as a resource with only `metadata.generateName`, make the
+report `INCOMPLETE`. Missing manifests, parser errors, and loader skip warnings
+also make the report `INCOMPLETE`. Fixtures cover a Deployment, a mix of
+accepted and rejected inputs, and a loader-accepted resource dropped during
+graph construction. Failed behavior fixtures or missing expected renders also
+make the corresponding scan `INCOMPLETE`, even if the observed partial output
+has zero findings. The default rule bundles remain advisory; there are no rule
 allowlists or suppressions.
 
 | Input or tool | Pin |
