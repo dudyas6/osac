@@ -1,4 +1,4 @@
-name: Advisory Helm and schema checks
+name: Advisory Helm, schema, and workload-policy checks
 
 on:  # yamllint disable-line rule:truthy
   workflow_call:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   helm-schema:
-    name: Advisory Helm and strict schema checks
+    name: Advisory Helm, strict schema, and workload-policy checks
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: true
@@ -46,7 +46,7 @@ jobs:
         working-directory: osac-installer
         run: timeout --kill-after=10s 5m helm dependency build charts/osac/
 
-      - name: Run advisory Helm and schema checks
+      - name: Run advisory Helm, schema, and workload-policy checks
         if: ${{ always() }}
         env:
           CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
@@ -63,7 +63,7 @@ jobs:
             "${DEPENDENCY_BUILD_RESULT}"; do
             if [[ "${result}" != success ]]; then
               detail="checkout=${CHECKOUT_RESULT}, Helm=${HELM_SETUP_RESULT}, Python=${PYTHON_SETUP_RESULT}, YAML=${YAML_PARSER_RESULT}, infra=${INFRA_SETUP_RESULT}, devstack=${DEVSTACK_SETUP_RESULT}, installer-dependencies=${DEPENDENCY_BUILD_RESULT}"
-              echo "## Advisory Helm and schema checks" >> "$GITHUB_STEP_SUMMARY"
+              echo "## Advisory Helm, schema, and workload-policy checks" >> "$GITHUB_STEP_SUMMARY"
               echo "**State: INCOMPLETE** — prerequisite setup did not complete (${detail})." >> "$GITHUB_STEP_SUMMARY"
               echo "::warning title=advisory-helm-schema::INCOMPLETE: prerequisite setup did not complete."
               exit 0
@@ -73,7 +73,7 @@ jobs:
           timeout --signal=TERM --kill-after=30s 35m python3 tools/advisory-helm-schema-checks.py
           status=$?
           if [[ "${status}" == 124 || "${status}" == 137 ]]; then
-            echo "**State: INCOMPLETE** — schema checks reached their 35-minute command deadline." >> "$GITHUB_STEP_SUMMARY"
+            echo "**State: INCOMPLETE** — advisory checks reached their 35-minute command deadline." >> "$GITHUB_STEP_SUMMARY"
             echo "::warning title=advisory-helm-schema::INCOMPLETE: runner reached its command deadline."
           elif [[ "${status}" != 0 ]]; then
             echo "**State: INCOMPLETE** — schema runner exited ${status}; see the log." >> "$GITHUB_STEP_SUMMARY"

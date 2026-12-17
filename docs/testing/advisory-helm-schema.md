@@ -1,8 +1,8 @@
-# Advisory Helm and schema checks
+# Advisory Helm, schema, and workload-policy checks
 
-The advisory Helm/schema workflow reports chart lint, rendering, and strict schema validation findings. It is separate
-from the required `CI` aggregate: findings, setup failures, and the scan deadline remain visible but do not fail or
-delay `CI`.
+The advisory chart, schema, and workload-policy workflow reports chart lint, rendering, schema, and workload-policy
+findings. It is separate from the required `CI` aggregate: findings, setup failures, and the scan deadline remain visible
+but do not fail or delay `CI`.
 
 ## Scope
 
@@ -16,15 +16,17 @@ or this guide changes. It:
 - Runs `kubeconform -strict` on the component and installer render set, using Kubernetes 1.30, OpenShift 4.17, and the
   pinned CRD catalog. The Kubernetes pass hands only Route and SecurityContextConstraints to the OpenShift pass; the
   OpenShift pass uses the pinned Kubernetes 1.30 schemas as fallback.
-- Preflights every rendered YAML input for parse errors and duplicate mapping keys before schema results can be reported
-  as clean. The same preflight is available to the later workload-policy scanner.
-- Runs clean and known-bad fixtures for Helm lint, Kubernetes, OpenShift, CRD, and the exact Kubernetes-to-OpenShift
-  handoff, plus a duplicate-key preflight fixture. A failed fixture marks the scan `INCOMPLETE`.
+- Preflights every rendered YAML input for parse errors and duplicate mapping keys before schema or workload-policy
+  results can be reported as clean.
+- Runs KubeLinter v0.8.3 and the pinned Checkov 3.4.14 image against the same component/UI render directory. Both
+  default rule bundles remain report-only; malformed or duplicate-key input makes both scanner results `INCOMPLETE`.
+- Runs clean and known-bad fixtures for Helm lint, Kubernetes, OpenShift, CRD, the Kubernetes-to-OpenShift handoff,
+  KubeLinter, and Checkov. A duplicate-key fixture verifies that Checkov's otherwise-clean result becomes
+  `INCOMPLETE`; a failed fixture marks the scan `INCOMPLETE`.
 
-The existing required Helm lint and admission/integration coverage are unchanged. This job does not run KubeLinter or
-Checkov; workload-policy comparison is a later rollout step. No schema is globally skipped. Kubeconform's verbose empty
-YAML-document records are excluded from summary reconciliation only when all resource fields are empty and the record
-has no validation errors.
+The existing required Helm lint and admission/integration coverage are unchanged; these report-only scanners do not
+replace or alter them. No schema is globally skipped. Kubeconform's verbose empty YAML-document records are excluded
+from summary reconciliation only when all resource fields are empty and the record has no validation errors.
 
 ## Pins
 
@@ -76,6 +78,9 @@ The 216 errors in each schema pass comprise 10 resources with duplicate `apiVers
 those two kinds at these pins, so the wrapper records them as incomplete instead of treating them as validated. The
 shared preflight now also reports the duplicate-key inputs before either schema or workload-policy scans can report
 `CLEAN`.
+
+For scanner scope, pins, fixture expectations, and report states, see the
+[advisory workload-policy guide](advisory-workload-policy.md).
 
 Per-file error counts are the same in each schema pass:
 

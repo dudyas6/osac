@@ -17,9 +17,10 @@ convert it to a draft. The queue runs `CI` and
 `E2E` again on the result of merging, so what lands is what was tested.
 
 The separate advisory Helm/schema job runs direct lint and rendering for the UI chart, renders component and installer
-charts, and validates those resources against pinned Kubernetes, OpenShift, and CRD schemas. It reports findings or
-incomplete scans without failing or delaying the required `CI` job. See the [advisory Helm/schema guide](../docs/testing/advisory-helm-schema.md)
-for scope, pins, and local commands.
+charts, validates those resources against pinned Kubernetes, OpenShift, and CRD schemas, and compares component
+manifests with KubeLinter and Checkov. It reports findings or incomplete scans without failing or delaying the required
+`CI` job. See the [advisory Helm/schema guide](../docs/testing/advisory-helm-schema.md) and
+[workload-policy guide](../docs/testing/advisory-workload-policy.md) for scope, pins, and local commands.
 
 ## BMaaS Netris
 

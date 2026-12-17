@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report-only Helm render and strict Kubeconform checks for OSAC."""
+"""Report-only Helm, schema, and workload-policy checks for OSAC."""
 
 from __future__ import annotations
 
@@ -29,6 +29,14 @@ INSTALLER = ROOT / "osac-installer"
 KUBECONFORM_VERSION = "0.8.0"
 KUBECONFORM_URL = "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz"
 KUBECONFORM_SHA256 = "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+KUBELINTER_VERSION = "0.8.3"
+KUBELINTER_URL = "https://github.com/stackrox/kube-linter/releases/download/v0.8.3/kube-linter-linux"
+KUBELINTER_SHA256 = "618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1"
+CHECKOV_VERSION = "3.4.14"
+CHECKOV_IMAGE = (
+    "docker.io/bridgecrew/checkov@sha256:"
+    "88a33c2e04916457842d798cba680a7e1aaaec265235a272e2308a68d94caaee"
+)
 KUBERNETES_SCHEMA = (
     "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/"
     "9680ca44334f09af1a899226a45d7ec49946998c/"
@@ -108,7 +116,12 @@ class Report:
         print(f"[{state.upper()}] {name}{duration}: {detail}", flush=True)
 
     def write_summary(self) -> None:
-        lines = ["## Advisory Helm and schema checks", "", "| Check | State | Time | Details |", "|---|---|---:|---|"]
+        lines = [
+            "## Advisory Helm, schema, and workload-policy checks",
+            "",
+            "| Check | State | Time | Details |",
+            "|---|---|---:|---|",
+        ]
         for item in self.items:
             seconds = "—" if item["seconds"] is None else f"{item['seconds']:.2f}s"
             detail = str(item["detail"]).replace("|", "\\|").replace("\n", " ")
@@ -122,9 +135,22 @@ class Report:
                 print(f"Could not write workflow summary: {error}", file=sys.stderr)
 
 
-def run_command(command: list[str], cwd: Path | None = None, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+def run_command(
+    command: list[str],
+    cwd: Path | None = None,
+    timeout: int = 900,
+    env: dict[str, str] | None = None,
+    merge_stderr: bool = True,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False
+        command,
+        cwd=cwd,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        timeout=timeout,
+        check=False,
     )
 
 
@@ -182,6 +208,68 @@ def install_kubeconform(cache: Path, report: Report) -> Path | None:
         return None
 
 
+def install_workload_tools(cache: Path, report: Report) -> tuple[Path | None, str | None]:
+    bin_dir = cache / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    kube_linter = bin_dir / "kube-linter"
+    try:
+        started = time.monotonic()
+        verified_download(KUBELINTER_URL, KUBELINTER_SHA256, kube_linter)
+        kube_linter.chmod(0o755)
+        version = run_command([str(kube_linter), "version"], timeout=30)
+        print_output("KubeLinter version", version.stdout)
+        if version.returncode or KUBELINTER_VERSION not in version.stdout:
+            raise RuntimeError("KubeLinter version verification failed")
+        report.add("KubeLinter setup", "clean", f"verified v{KUBELINTER_VERSION}", time.monotonic() - started)
+    except Exception as error:
+        report.add("KubeLinter setup", "incomplete", str(error), time.monotonic() - started)
+        kube_linter = None
+
+    engine = shutil.which("docker") or shutil.which("podman")
+    if not engine:
+        report.add("Checkov setup", "incomplete", "Docker or Podman is required for the pinned Checkov image")
+        return kube_linter, None
+
+    started = time.monotonic()
+    try:
+        command, env = container_command(engine, ["run", "--rm", CHECKOV_IMAGE, "--version"])
+        version = run_command(command, timeout=180, env=env)
+        print_output("Checkov version", version.stdout)
+        if version.returncode or CHECKOV_VERSION not in version.stdout:
+            details = version.stdout.strip()[-500:] or f"container engine exited {version.returncode}"
+            raise RuntimeError(f"pinned Checkov image setup/version check failed: {details}")
+        report.add(
+            "Checkov setup",
+            "clean",
+            f"{Path(engine).name}; verified v{CHECKOV_VERSION} image digest",
+            time.monotonic() - started,
+        )
+    except Exception as error:
+        report.add("Checkov setup", "incomplete", str(error), time.monotonic() - started)
+        engine = None
+    return kube_linter, engine
+
+
+def container_command(engine: str, arguments: list[str]) -> tuple[list[str], dict[str, str] | None]:
+    if Path(engine).name != "podman":
+        return [engine, *arguments], None
+    state = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "osac-advisory-helm-schema" / "podman"
+    runtime = state / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    runtime.chmod(0o700)
+    for name in ("storage", "runroot", "tmp"):
+        (state / name).mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["XDG_RUNTIME_DIR"] = str(runtime)
+    return [
+        engine,
+        "--root", str(state / "storage"),
+        "--runroot", str(state / "runroot"),
+        "--tmpdir", str(state / "tmp"),
+        *arguments,
+    ], env
+
+
 def parse_json_output(output: str, tool_name: str) -> dict[str, Any]:
     try:
         start = output.index("{")
@@ -192,6 +280,45 @@ def parse_json_output(output: str, tool_name: str) -> dict[str, Any]:
     except (ValueError, json.JSONDecodeError) as error:
         excerpt = output.strip()[-500:] or "(no output)"
         raise RuntimeError(f"{tool_name} did not produce valid JSON: {error}; output: {excerpt}") from error
+
+
+def checkov_command(engine: str, target: Path) -> tuple[list[str], dict[str, str] | None]:
+    mount_mode = "ro,Z" if Path(engine).name == "podman" else "ro"
+    coverage_script = (ROOT / "tools/checkov-manifest-coverage.py").read_text(encoding="utf-8")
+    return container_command(engine, [
+        "run", "--rm", "--entrypoint", "python3",
+        "--volume", f"{target.resolve()}:/osac-manifests:{mount_mode}",
+        "--workdir", "/tmp",
+        CHECKOV_IMAGE,
+        "-c", coverage_script, "/osac-manifests",
+    ])
+
+
+def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], dict[str, Any], list[str]]:
+    command, env = checkov_command(engine, target)
+    process = run_command(command, timeout=900, env=env, merge_stderr=False)
+    stderr = process.stderr or ""
+    if stderr.strip():
+        print_output("Checkov diagnostics", stderr)
+    diagnostics = [line for line in stderr.splitlines() if "Kubernetes skipping " in line]
+    prefix = "OSAC_CHECKOV_COVERAGE="
+    coverage_lines = [line for line in process.stdout.splitlines() if line.startswith(prefix)]
+    if len(coverage_lines) != 1:
+        raise RuntimeError("Checkov did not report original manifest coverage")
+    coverage = json.loads(coverage_lines[0].removeprefix(prefix))
+    output = process.stdout.replace(coverage_lines[0], "", 1)
+    return process.returncode, parse_json_output(output, "Checkov"), coverage, diagnostics
+
+
+def complete_checkov_coverage(coverage: dict[str, Any]) -> bool:
+    return (
+        coverage["expected"] > 0
+        and coverage["expected"] == coverage["matched"]
+        and coverage["graph_expected"] > 0
+        and coverage["graph_expected"] == coverage["graph_matched"]
+        and not any(coverage[key] for key in ("missing", "unexpected", "rejected"))
+        and not any(coverage[key] for key in ("graph_missing", "unsupported"))
+    )
 
 
 def run_kubeconform(
@@ -284,6 +411,103 @@ def count_manifest_objects(manifests: Path) -> tuple[int, int]:
                 if document.get("apiVersion") and document.get("kind"):
                     count += 1
     return len(files), count
+
+
+def checkov_failures(report_data: dict[str, Any]) -> list[dict[str, Any]]:
+    results = report_data.get("results", {})
+    if not isinstance(results, dict):
+        return []
+    failed = results.get("failed_checks", [])
+    return failed if isinstance(failed, list) else []
+
+
+def valid_checkov_report(report_data: dict[str, Any]) -> bool:
+    results = report_data.get("results")
+    summary = report_data.get("summary")
+    if not isinstance(summary, dict) or not isinstance(results, dict):
+        return False
+    if report_data.get("check_type") != "kubernetes":
+        return False
+    count = summary.get("resource_count")
+    if type(count) is not int or count < 0:
+        return False
+    for key in ("passed", "failed", "skipped", "parsing_errors"):
+        entries = results.get(key if key == "parsing_errors" else f"{key}_checks")
+        if not isinstance(entries, list) or type(summary.get(key)) is not int or summary[key] != len(entries):
+            return False
+    return True
+
+
+def checkov_scan_state(
+    code: int,
+    data: dict[str, Any],
+    coverage: dict[str, Any],
+    loader_skips: list[str],
+    inputs_complete: bool,
+    fixture_verified: bool,
+    input_preflight_complete: bool,
+) -> str:
+    if not valid_checkov_report(data):
+        return "incomplete"
+    if not inputs_complete or not fixture_verified or not input_preflight_complete:
+        return "incomplete"
+    parsing_errors = data["results"]["parsing_errors"]
+    if (
+        not complete_checkov_coverage(coverage)
+        or coverage["graph_resource_count"] != data["summary"]["resource_count"]
+        or parsing_errors
+        or loader_skips
+    ):
+        return "incomplete"
+    failures = checkov_failures(data)
+    expected_code = 1 if failures else 0
+    if code != expected_code:
+        return "incomplete"
+    return "findings" if failures else "clean"
+
+
+def kube_linter_rejection_messages(output: str) -> list[str]:
+    return [
+        line.strip()
+        for line in output.splitlines()
+        if re.search(
+            r"failed-to-load-object|failed to (?:load|parse|decode)|"
+            r"(?:error|failed) (?:while )?unmarshaling|invalid resource",
+            line,
+            re.IGNORECASE,
+        )
+    ]
+
+
+def kube_linter_finding_count(output: str) -> int | None:
+    match = re.search(r"found\s+(\d+)\s+lint errors?", output, re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    if any(line.strip() == "No lint errors found!" for line in output.splitlines()):
+        return 0
+    return None
+
+
+def relative_path(raw_path: str, base: Path) -> str:
+    raw_path = raw_path.replace("/osac-manifests/", "")
+    try:
+        return str(Path(raw_path).resolve().relative_to(base.resolve()))
+    except (OSError, ValueError):
+        return raw_path
+
+
+def finding_breakdown(output: str, manifests: Path) -> tuple[Counter[str], Counter[str]]:
+    rules: Counter[str] = Counter()
+    files: Counter[str] = Counter()
+    for line in output.splitlines():
+        marker = "(check: "
+        if marker not in line:
+            continue
+        path = relative_path(line.split(":", 1)[0], manifests)
+        check = line.split(marker, 1)[1].split(",", 1)[0]
+        rules[check] += 1
+        files[path] += 1
+    return rules, files
 
 
 def write_fixture(directory: Path, filename: str, content: str) -> Path:
@@ -579,6 +803,217 @@ def run_fixtures(
     return statuses
 
 
+BAD_WORKLOAD = """apiVersion: v1
+kind: Pod
+metadata:
+  name: advisory-known-bad
+spec:
+  containers:
+    - name: app
+      image: nginx:latest
+"""
+
+
+def run_workload_fixtures(
+    kube_linter: Path | None,
+    checkov_engine: str | None,
+    scratch: Path,
+    report: Report,
+) -> dict[str, bool]:
+    statuses: dict[str, bool] = {}
+    clean = write_fixture(scratch / "kube-linter-clean", "configmap.yaml", CLEAN_CONFIGMAP)
+    bad = write_fixture(scratch / "kube-linter-bad", "pod.yaml", BAD_WORKLOAD)
+
+    if kube_linter:
+        started = time.monotonic()
+        try:
+            clean_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(clean.parent)], timeout=120
+            )
+            bad_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(bad.parent)], timeout=120
+            )
+            invalid = write_fixture(
+                scratch / "kube-linter-invalid",
+                "manifest.yaml",
+                BAD_WORKLOAD + "  nodeSelector: 123\n",
+            )
+            invalid_result = run_command(
+                [str(kube_linter), "lint", "--fail-on-invalid-resource", str(invalid.parent)], timeout=120
+            )
+            print_output("KubeLinter clean fixture", clean_result.stdout)
+            print_output("KubeLinter known-bad fixture", bad_result.stdout)
+            print_output("KubeLinter invalid-resource fixture", invalid_result.stdout)
+            clean_verified = (
+                clean_result.returncode == 0
+                and kube_linter_finding_count(clean_result.stdout) == 0
+                and not kube_linter_rejection_messages(clean_result.stdout)
+                and bad_result.returncode != 0
+                and (kube_linter_finding_count(bad_result.stdout) or 0) > 0
+                and not kube_linter_rejection_messages(bad_result.stdout)
+            )
+            invalid_verified = (
+                invalid_result.returncode != 0 and bool(kube_linter_rejection_messages(invalid_result.stdout))
+            )
+            statuses["kube-linter"] = clean_verified and invalid_verified
+            report.add(
+                "KubeLinter fixtures",
+                "clean" if statuses["kube-linter"] else "incomplete",
+                "clean, known-bad, and invalid-resource behavior verified"
+                if statuses["kube-linter"] else "one or more KubeLinter fixture expectations failed",
+                time.monotonic() - started,
+            )
+        except Exception as error:
+            statuses["kube-linter"] = False
+            report.add("KubeLinter fixtures", "incomplete", str(error), time.monotonic() - started)
+    else:
+        statuses["kube-linter"] = False
+        report.add("KubeLinter fixtures", "incomplete", "pinned KubeLinter is unavailable")
+
+    if checkov_engine:
+        started = time.monotonic()
+        try:
+            clean_rc, clean_data, clean_coverage, clean_skips = run_checkov(checkov_engine, clean.parent)
+            deployment = write_fixture(
+                scratch / "checkov-deployment",
+                "deployment.yaml",
+                BAD_DEPLOYMENT.replace("not-an-integer", "1"),
+            )
+            bad_rc, bad_data, bad_coverage, bad_skips = run_checkov(checkov_engine, deployment.parent)
+            mixed = write_fixture(
+                scratch / "checkov-mixed",
+                "configmaps.yaml",
+                CLEAN_CONFIGMAP + "---\n" + CLEAN_CONFIGMAP.replace("advisory-clean-fixture", "'invalid#name'"),
+            )
+            write_fixture(mixed.parent, "rejected.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata: [\n")
+            _, mixed_data, mixed_coverage, _ = run_checkov(checkov_engine, mixed.parent)
+            generated = write_fixture(
+                scratch / "checkov-generated-name",
+                "generated-configmap.yaml",
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  generateName: advisory-generated-fixture-\n",
+            )
+            generated_rc, generated_data, generated_coverage, generated_skips = run_checkov(
+                checkov_engine, generated.parent
+            )
+            duplicate = write_fixture(
+                scratch / "checkov-duplicate-keys",
+                "configmap.yaml",
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n"
+                "  name: advisory-duplicate-first\n"
+                "  name: advisory-duplicate-second\n"
+                "  namespace: advisory-fixtures\ndata:\n  mode: clean\n",
+            )
+            duplicate_files, duplicate_issues = preflight_manifest_tree(duplicate.parent)
+            duplicate_rc, duplicate_data, duplicate_coverage, duplicate_skips = run_checkov(
+                checkov_engine, duplicate.parent
+            )
+
+            for title, data in (
+                ("Checkov clean fixture", clean_data),
+                ("Checkov Deployment findings fixture", bad_data),
+                ("Checkov mixed-input fixture", mixed_data),
+                ("Checkov graph-dropped input fixture", generated_data),
+                ("Checkov duplicate-key input fixture", duplicate_data),
+            ):
+                print_output(title, json.dumps(data.get("summary", {}), indent=2))
+            for title, coverage in (
+                ("Checkov mixed-input coverage", mixed_coverage),
+                ("Checkov graph-dropped input coverage", generated_coverage),
+                ("Checkov duplicate-key input coverage", duplicate_coverage),
+            ):
+                print_output(title, json.dumps(coverage, indent=2))
+
+            clean_verified = (
+                clean_rc == 0
+                and valid_checkov_report(clean_data)
+                and not checkov_failures(clean_data)
+                and not clean_skips
+                and complete_checkov_coverage(clean_coverage)
+                and clean_coverage["graph_resource_count"] == clean_data["summary"]["resource_count"]
+            )
+            bad_verified = (
+                bad_rc == 1
+                and valid_checkov_report(bad_data)
+                and bool(checkov_failures(bad_data))
+                and not bad_skips
+                and complete_checkov_coverage(bad_coverage)
+                and bad_coverage["graph_resource_count"] == bad_data["summary"]["resource_count"]
+                and bad_data["summary"]["resource_count"] > bad_coverage["matched"] == 1
+            )
+            mixed_incomplete = (
+                valid_checkov_report(mixed_data)
+                and mixed_coverage["matched"] == 1
+                and len(mixed_coverage["missing"]) == 1
+                and bool(mixed_coverage["rejected"])
+                and not complete_checkov_coverage(mixed_coverage)
+            )
+            graph_drop_incomplete = (
+                generated_rc == 0
+                and not generated_skips
+                and (
+                    not valid_checkov_report(generated_data)
+                    or generated_data["summary"]["resource_count"] == 0
+                )
+                and generated_coverage["expected"] == generated_coverage["matched"] == 1
+                and generated_coverage["graph_expected"] == 1
+                and generated_coverage["graph_matched"] == 0
+                and len(generated_coverage["graph_missing"]) == 1
+                and not checkov_failures(generated_data)
+                and not complete_checkov_coverage(generated_coverage)
+            )
+            duplicate_collapsed_cleanly = (
+                duplicate_rc == 0
+                and not duplicate_skips
+                and valid_checkov_report(duplicate_data)
+                and not checkov_failures(duplicate_data)
+                and not duplicate_data["results"]["parsing_errors"]
+                and complete_checkov_coverage(duplicate_coverage)
+                and duplicate_coverage["graph_resource_count"] == duplicate_data["summary"]["resource_count"]
+            )
+            duplicate_preflight_rejected = duplicate_files == 1 and any(
+                "duplicate YAML key 'name'" in issue for issue in duplicate_issues
+            )
+            duplicate_incomplete = checkov_scan_state(
+                duplicate_rc,
+                duplicate_data,
+                duplicate_coverage,
+                duplicate_skips,
+                inputs_complete=True,
+                fixture_verified=True,
+                input_preflight_complete=False,
+            ) == "incomplete"
+            duplicate_verified = (
+                duplicate_preflight_rejected and duplicate_collapsed_cleanly and duplicate_incomplete
+            )
+            statuses["checkov"] = clean_verified and bad_verified and mixed_incomplete and graph_drop_incomplete
+            statuses["checkov duplicate-key preflight"] = duplicate_verified
+            report.add(
+                "Checkov fixtures",
+                "clean" if statuses["checkov"] else "incomplete",
+                "clean, findings, rejected-input, and graph-dropped behavior verified"
+                if statuses["checkov"] else "one or more Checkov coverage fixture expectations failed",
+                time.monotonic() - started,
+            )
+            report.add(
+                "Checkov duplicate-key preflight fixture",
+                "clean" if duplicate_verified else "incomplete",
+                "preflight rejected the duplicate key and kept Checkov's otherwise-clean report incomplete"
+                if duplicate_verified else "duplicate-key fixture did not prove incomplete status",
+                time.monotonic() - started,
+            )
+        except Exception as error:
+            statuses["checkov"] = False
+            statuses["checkov duplicate-key preflight"] = False
+            report.add("Checkov fixtures", "incomplete", str(error), time.monotonic() - started)
+            report.add("Checkov duplicate-key preflight fixture", "incomplete", str(error), time.monotonic() - started)
+    else:
+        statuses["checkov"] = False
+        statuses["checkov duplicate-key preflight"] = False
+        report.add("Checkov fixtures", "incomplete", "pinned Checkov image is unavailable")
+        report.add("Checkov duplicate-key preflight fixture", "incomplete", "pinned Checkov image is unavailable")
+    return statuses
+
+
 def render_chart(
     helm: str,
     chart: Path,
@@ -724,6 +1159,124 @@ def report_kubeconform(
         report.add(name, "incomplete", str(error), time.monotonic() - started)
 
 
+def report_kube_linter(
+    binary: Path,
+    manifests: Path,
+    report: Report,
+    inputs_complete: bool,
+    input_preflight_complete: bool,
+    fixture_verified: bool,
+) -> None:
+    started = time.monotonic()
+    try:
+        process = run_command(
+            [str(binary), "lint", "--fail-on-invalid-resource", str(manifests)], timeout=900
+        )
+        print_output("KubeLinter findings", process.stdout)
+        rules, files = finding_breakdown(process.stdout, manifests)
+        input_files, input_objects = count_manifest_objects(manifests)
+        for check, count in sorted(rules.items()):
+            print(f"KubeLinter rule {check}: {count}")
+        for filename, count in sorted(files.items()):
+            print(f"KubeLinter file {filename}: {count}")
+        count = kube_linter_finding_count(process.stdout)
+        rejections = kube_linter_rejection_messages(process.stdout)
+        for message in rejections:
+            print(f"KubeLinter rejected/parse diagnostic: {message}")
+        print(f"KubeLinter: input coverage: {input_objects} Kubernetes object(s) in {input_files} file(s)")
+        if not input_files or not input_objects:
+            state, detail = "incomplete", "no rendered Kubernetes objects were supplied to KubeLinter"
+        elif not input_preflight_complete:
+            state, detail = "incomplete", "shared preflight rejected malformed or duplicate-key component YAML"
+        elif rejections:
+            state, detail = "incomplete", f"{len(rejections)} load/rejection diagnostic(s)"
+        elif count is None:
+            state, detail = "incomplete", f"KubeLinter exited {process.returncode} without a recognized summary"
+        elif process.returncode != (1 if count else 0):
+            state, detail = "incomplete", f"KubeLinter exited {process.returncode} after reporting {count} finding(s)"
+        else:
+            state = "findings" if count else "clean"
+            detail = f"{count} finding(s) in {input_objects} object(s) across {input_files} file(s)"
+        if not inputs_complete or not fixture_verified:
+            state = "incomplete"
+            reasons = []
+            if not inputs_complete:
+                reasons.append("one or more expected component renders are missing")
+            if not fixture_verified:
+                reasons.append("the KubeLinter fixture did not verify behavior")
+            detail = f"PARTIAL/UNVERIFIED; observed result: {detail}; " + "; ".join(reasons)
+        report.add("KubeLinter", state, detail, time.monotonic() - started)
+    except Exception as error:
+        report.add("KubeLinter", "incomplete", str(error), time.monotonic() - started)
+
+
+def report_checkov(
+    engine: str,
+    manifests: Path,
+    report: Report,
+    inputs_complete: bool,
+    input_preflight_complete: bool,
+    fixture_verified: bool,
+) -> None:
+    started = time.monotonic()
+    try:
+        code, data, coverage, loader_skips = run_checkov(engine, manifests)
+        failures = checkov_failures(data)
+        print(f"--- Checkov findings ({len(failures)}) ---")
+        for item in failures:
+            filename = relative_path(str(item.get("file_path", "unknown")), manifests)
+            print(
+                f"Checkov: {filename}: {item.get('check_id', 'unknown')}: "
+                f"{item.get('check_name', 'unnamed check')} ({item.get('resource', 'unknown resource')})"
+            )
+        checks = Counter(str(item.get("check_id", "unknown")) for item in failures)
+        files = Counter(relative_path(str(item.get("file_path", "unknown")), manifests) for item in failures)
+        for check, count in sorted(checks.items()):
+            print(f"Checkov rule {check}: {count}")
+        for filename, count in sorted(files.items()):
+            print(f"Checkov file {filename}: {count}")
+        print_output("Checkov original manifest coverage", json.dumps(coverage, indent=2))
+        state = checkov_scan_state(
+            code,
+            data,
+            coverage,
+            loader_skips,
+            inputs_complete,
+            fixture_verified,
+            input_preflight_complete,
+        )
+        if not valid_checkov_report(data):
+            detail = "Checkov did not produce a consistent Kubernetes results and coverage report"
+        else:
+            parsing_errors = data["results"]["parsing_errors"]
+            for error in parsing_errors:
+                print(f"Checkov parsing error: {error}")
+            detail = (
+                f"{len(failures)} finding(s) across {len(files)} file(s); "
+                f"{coverage['matched']} of {coverage['expected']} readable input manifest(s) matched; "
+                f"{coverage['graph_matched']} of {coverage['graph_expected']} source resource(s) survived "
+                "Checkov graph filtering; "
+                f"{data['summary']['resource_count']} graph resource(s) in Checkov's report and "
+                f"{coverage['graph_resource_count']} in the coverage graph; "
+                f"{len(coverage['missing'])} missing, {len(coverage['unexpected'])} unexpected, "
+                f"{len(coverage['rejected'])} rejected input file(s), "
+                f"{len(coverage['graph_missing'])} missing after graph filtering, "
+                f"{len(coverage['unsupported'])} unsupported input(s); "
+                f"{len(parsing_errors)} parsing error(s), {len(loader_skips)} Kubernetes loader skip warning(s)"
+            )
+            if not input_preflight_complete:
+                detail += "; shared preflight rejected malformed or duplicate-key component YAML"
+            if coverage["graph_resource_count"] != data["summary"]["resource_count"]:
+                detail += "; Checkov report resource count did not match graph coverage"
+            if not inputs_complete or not fixture_verified:
+                detail += "; one or more renders or scanner fixtures are incomplete"
+            if state == "incomplete" and code not in {0, 1}:
+                detail += f"; Checkov exited unexpectedly with status {code}"
+        report.add("Checkov comparator", state, detail, time.monotonic() - started)
+    except Exception as error:
+        report.add("Checkov comparator", "incomplete", str(error), time.monotonic() - started)
+
+
 def check_ui_chart(helm: str, manifests: Path, report: Report) -> bool:
     started = time.monotonic()
     chart = ROOT / "osac-ui/charts/ui"
@@ -759,20 +1312,26 @@ def render_and_validate(
     helm: str | None,
     kubeconform: Path | None,
     openshift_schema: Path | None,
+    kube_linter: Path | None,
+    checkov_engine: str | None,
     scratch: Path,
     cache: Path,
     report: Report,
     fixture_status: dict[str, bool],
+    workload_fixture_status: dict[str, bool],
 ) -> None:
     if not helm:
         report.add("Helm render", "incomplete", "Helm is not available on PATH")
         report.add("Kubeconform", "incomplete", "no chart renders were produced")
+        report.add("KubeLinter", "incomplete", "no component renders were produced")
+        report.add("Checkov comparator", "incomplete", "no component renders were produced")
         return
 
     started = time.monotonic()
     manifests = scratch / "rendered"
     component_manifests = manifests / "components"
-    renders_ok = check_ui_chart(helm, component_manifests, report)
+    component_renders_ok = check_ui_chart(helm, component_manifests, report)
+    renders_ok = component_renders_ok
 
     for chart in component_charts():
         component = chart["component"]
@@ -783,6 +1342,7 @@ def render_and_validate(
         slug = f"{component.replace('/', '-')}-{chart_name}"
         rendered = render_chart(helm, chart_dir, slug, component_manifests / f"{slug}.yaml", values)
         print(f"[{'OK' if rendered else 'FAILED'}] {component}/charts/{chart_name}", flush=True)
+        component_renders_ok = component_renders_ok and rendered
         renders_ok = renders_ok and rendered
 
     installer_ok = render_installer(helm, manifests)
@@ -795,6 +1355,16 @@ def render_and_validate(
         "Rendered YAML input preflight",
         "clean" if input_preflight_complete else "incomplete",
         f"checked {preflight_files} YAML/JSON file(s); {len(preflight_issues)} malformed or duplicate-key issue(s)",
+    )
+    component_preflight_files, component_preflight_issues = preflight_manifest_tree(component_manifests)
+    for issue in component_preflight_issues:
+        print(f"Rendered component YAML preflight: {issue}", flush=True)
+    component_preflight_complete = component_preflight_files > 0 and not component_preflight_issues
+    report.add(
+        "Rendered component YAML preflight",
+        "clean" if component_preflight_complete else "incomplete",
+        f"checked {component_preflight_files} YAML/JSON file(s); "
+        f"{len(component_preflight_issues)} malformed or duplicate-key issue(s)",
     )
     component_files, component_objects = count_manifest_objects(component_manifests)
     all_files, all_objects = count_manifest_objects(manifests)
@@ -849,13 +1419,38 @@ def render_and_validate(
     if not fixtures:
         report.add("Kubeconform fixture gate", "incomplete", "one or more fixture checks were not verified")
 
+    if kube_linter:
+        report_kube_linter(
+            kube_linter,
+            component_manifests,
+            report,
+            component_renders_ok,
+            component_preflight_complete,
+            workload_fixture_status.get("kube-linter", False),
+        )
+    else:
+        report.add("KubeLinter", "incomplete", "pinned KubeLinter is unavailable or component renders are missing")
+
+    if checkov_engine:
+        report_checkov(
+            checkov_engine,
+            component_manifests,
+            report,
+            component_renders_ok,
+            component_preflight_complete,
+            workload_fixture_status.get("checkov", False)
+            and workload_fixture_status.get("checkov duplicate-key preflight", False),
+        )
+    else:
+        report.add("Checkov comparator", "incomplete", "pinned Checkov image is unavailable or component renders are missing")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--self-test-only",
         action="store_true",
-        help="run known-good and known-bad Helm/schema fixtures without rendering repository charts",
+        help="run clean and known-bad fixtures without rendering repository charts",
     )
     args = parser.parse_args()
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
@@ -865,11 +1460,24 @@ def main() -> int:
     report = Report(summary)
     helm = shutil.which("helm")
     kubeconform = install_kubeconform(cache, report)
+    kube_linter, checkov_engine = install_workload_tools(cache, report)
     openshift_schema = prepare_openshift_schemas(cache, report)
     fixture_status = run_fixtures(helm, kubeconform, openshift_schema, cache / "tests", cache / "schema-cache", report)
+    workload_fixture_status = run_workload_fixtures(
+        kube_linter, checkov_engine, cache / "workload-fixtures", report
+    )
     if not args.self_test_only:
         render_and_validate(
-            helm, kubeconform, openshift_schema, cache / f"run-{int(time.time())}", cache, report, fixture_status
+            helm,
+            kubeconform,
+            openshift_schema,
+            kube_linter,
+            checkov_engine,
+            cache / f"run-{int(time.time())}",
+            cache,
+            report,
+            fixture_status,
+            workload_fixture_status,
         )
     report.write_summary()
     # The advisory workflow exposes results without changing the required CI conclusion.
