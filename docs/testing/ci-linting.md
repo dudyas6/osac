@@ -1,10 +1,9 @@
 # Advisory CI quality checks
 
-The existing `CI` check runs three repository-wide static checks in the
-`pre-commit` workflow. They are report-only during OSAC-8745 baseline cleanup:
-findings are printed in the workflow logs and summarized in the job summary,
-but do not fail `CI`. Setup or scan errors are reported as incomplete and also
-do not fail `CI`.
+The `CI` workflow runs three repository-wide static checks in a parallel
+advisory job during OSAC-8745 baseline cleanup. Findings appear in the logs and
+job summary. Setup or scan errors appear as `INCOMPLETE`. The required `CI`
+check can finish before this job.
 
 ## Scope and exclusions
 
@@ -49,9 +48,9 @@ tracked inputs in scope. To run only the fixture checks:
 python3 tools/advisory-linters.py --self-test-only
 ```
 
-Findings do not produce a failing exit status. Setup, fixture, or scan failures
-do; the CI step uses `continue-on-error` and the summary labels these cases
-`INCOMPLETE`, so they remain visible without blocking merges.
+The runner returns zero for findings and a nonzero exit status for setup,
+fixture, or scan failures. CI allows eight minutes for the runner and reports
+failures and timeouts as `INCOMPLETE`.
 
 ## Initial baseline
 
@@ -209,10 +208,13 @@ KubeLinter and Checkov receive the same rendered first-party component chart
 files, including the UI chart. The report lists input files and Kubernetes
 object counts for each scanner. KubeLinter runs with
 `--fail-on-invalid-resource`. A load failure makes the scan `INCOMPLETE` even
-when it also reports policy findings. Checkov must account for the input
-objects in its resource count and report no parser errors or Kubernetes loader
-skip warnings before the scan is considered complete. Failed behavior fixtures
-or missing expected renders also make
+when it also reports policy findings. Checkov coverage matches the original
+manifest identities against its loader output by file, API version, kind,
+namespace, and name. The graph resource count is reported separately because a
+Deployment can contribute a Pod template as well. Missing manifests, parser
+errors, and loader skip warnings make the report `INCOMPLETE`. Fixtures cover
+a Deployment and a mix of accepted and rejected inputs. Failed behavior
+fixtures or missing expected renders also make
 the corresponding scan `INCOMPLETE`, even if the observed partial output has
 zero findings. The default rule bundles remain advisory; there are no rule
 allowlists or suppressions.

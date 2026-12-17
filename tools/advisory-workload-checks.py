@@ -310,18 +310,17 @@ def checkov_command(engine: str, target: Path) -> tuple[list[str], dict[str, str
     # Only mount generated files and fixtures. Podman needs a private SELinux
     # label to let the container read them on enforcing hosts.
     mount_mode = "ro,Z" if Path(engine).name == "podman" else "ro"
+    coverage_script = (ROOT / "tools/checkov-manifest-coverage.py").read_text(encoding="utf-8")
     return container_command(engine, [
-        "run", "--rm",
+        "run", "--rm", "--entrypoint", "python3",
         "--volume", f"{target.resolve()}:/osac-manifests:{mount_mode}",
         "--workdir", "/tmp",
         CHECKOV_IMAGE,
-        "--framework", "kubernetes",
-        "--directory", "/osac-manifests",
-        "--output", "json",
+        "-c", coverage_script, "/osac-manifests",
     ])
 
 
-def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], list[str]]:
+def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], dict[str, Any], list[str]]:
     command, env = checkov_command(engine, target)
     process = run_command(command, timeout=900, env=env, merge_stderr=False)
     if process.stderr.strip():
@@ -330,7 +329,21 @@ def run_checkov(engine: str, target: Path) -> tuple[int, dict[str, Any], list[st
         line for line in process.stderr.splitlines()
         if "Kubernetes skipping " in line
     ]
-    return process.returncode, parse_json_output(process.stdout, "Checkov"), diagnostics
+    prefix = "OSAC_CHECKOV_COVERAGE="
+    coverage_lines = [line for line in process.stdout.splitlines() if line.startswith(prefix)]
+    if len(coverage_lines) != 1:
+        raise RuntimeError("Checkov did not report original manifest coverage")
+    coverage = json.loads(coverage_lines[0].removeprefix(prefix))
+    output = process.stdout.replace(coverage_lines[0], "", 1)
+    return process.returncode, parse_json_output(output, "Checkov"), coverage, diagnostics
+
+
+def complete_checkov_coverage(coverage: dict[str, Any]) -> bool:
+    return (
+        coverage["expected"] > 0
+        and coverage["expected"] == coverage["matched"]
+        and not any(coverage[key] for key in ("missing", "unexpected", "rejected"))
+    )
 
 
 def result_resources(report_data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -805,10 +818,23 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
     if isinstance(engine, str):
         started = time.monotonic()
         try:
-            clean_rc, clean_data, clean_skips = run_checkov(engine, clean_workload.parent)
-            bad_rc, bad_data, bad_skips = run_checkov(engine, bad_workload.parent)
-            print_output("Checkov clean fixture", json.dumps(clean_data, indent=2))
-            print_output("Checkov known-bad fixture", json.dumps(bad_data, indent=2))
+            clean_rc, clean_data, clean_coverage, clean_skips = run_checkov(engine, clean_workload.parent)
+            deployment = write_fixture(
+                fixtures / "checkov-deployment", "deployment.yaml",
+                BAD_SCHEMA_FIXTURE.replace("not-an-integer", "1"),
+            )
+            bad_rc, bad_data, bad_coverage, bad_skips = run_checkov(engine, deployment.parent)
+            mixed = write_fixture(
+                fixtures / "checkov-mixed", "configmaps.yaml",
+                CLEAN_FIXTURE + "---\n" + CLEAN_FIXTURE.replace("advisory-clean-fixture", "'invalid#name'"),
+            )
+            write_fixture(mixed.parent, "rejected.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata: [\n")
+            _, mixed_data, mixed_coverage, _ = run_checkov(engine, mixed.parent)
+            print_output("Checkov clean fixture", json.dumps(clean_data.get("summary", {}), indent=2))
+            print_output("Checkov Deployment findings fixture", json.dumps(bad_data.get("summary", {}), indent=2))
+            for finding in checkov_failures(bad_data):
+                print(f"Checkov Deployment fixture: {finding['check_id']} ({finding['resource']})")
+            print_output("Checkov mixed-input coverage fixture", json.dumps(mixed_coverage, indent=2))
             clean_failed = checkov_failures(clean_data)
             bad_failed = checkov_failures(bad_data)
             passed = (
@@ -818,7 +844,13 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
                 and valid_checkov_report(bad_data)
                 and not (clean_skips or bad_skips)
                 and all(data["summary"]["parsing_errors"] == 0 for data in (clean_data, bad_data))
-                and all(data["summary"]["resource_count"] == 1 for data in (clean_data, bad_data))
+                and all(complete_checkov_coverage(item) for item in (clean_coverage, bad_coverage))
+                and bad_data["summary"]["resource_count"] > bad_coverage["matched"] == 1
+                and valid_checkov_report(mixed_data)
+                and mixed_coverage["matched"] == 1
+                and len(mixed_coverage["missing"]) == 1
+                and bool(mixed_coverage["rejected"])
+                and not complete_checkov_coverage(mixed_coverage)
                 and not clean_failed
                 and bool(bad_failed)
             )
@@ -826,7 +858,8 @@ def fixture_checks(tools: dict[str, Path | str | None], scratch: Path, schema_ca
             report.add(
                 "Checkov fixtures",
                 "clean" if passed else "incomplete",
-                "clean manifest accepted and known-bad Pod findings reported" if passed else "fixture expectations were not met",
+                "clean manifest and Deployment identities matched; mixed input was incomplete"
+                if passed else "fixture expectations were not met",
                 time.monotonic() - started,
             )
         except Exception as error:
@@ -1073,7 +1106,7 @@ def report_checkov(
 ) -> None:
     started = time.monotonic()
     try:
-        code, data, loader_skips = run_checkov(engine, manifests)
+        code, data, coverage, loader_skips = run_checkov(engine, manifests)
         failures = checkov_failures(data)
         print(f"--- Checkov findings ({len(failures)}) ---")
         for item in failures:
@@ -1088,8 +1121,7 @@ def report_checkov(
             print(f"Checkov rule {check}: {count}")
         for filename, count in sorted(files.items()):
             print(f"Checkov file {filename}: {count}")
-        input_files, input_objects = count_manifest_objects(manifests)
-        print(f"Checkov: input coverage: {input_objects} Kubernetes object(s) in {input_files} file(s)")
+        print_output("Checkov original manifest coverage", json.dumps(coverage, indent=2))
         state = "incomplete"
         if not valid_checkov_report(data):
             detail = "Checkov did not produce a consistent Kubernetes results and coverage report"
@@ -1097,13 +1129,15 @@ def report_checkov(
             parsing_errors = data["results"]["parsing_errors"]
             for error in parsing_errors:
                 print(f"Checkov parsing error: {error}")
-            processed = data["summary"]["resource_count"]
             detail = (
                 f"{len(failures)} finding(s) across {len(files)} file(s); "
-                f"Checkov counted {processed} of {input_objects} input object(s) in {input_files} file(s); "
+                f"{coverage['matched']} of {coverage['expected']} readable input manifest(s) matched; "
+                f"{data['summary']['resource_count']} graph resource(s); "
+                f"{len(coverage['missing'])} missing, {len(coverage['unexpected'])} unexpected, "
+                f"{len(coverage['rejected'])} rejected input file(s); "
                 f"{len(parsing_errors)} parsing error(s), {len(loader_skips)} Kubernetes loader skip warning(s)"
             )
-            if input_objects and processed == input_objects and not (parsing_errors or loader_skips):
+            if complete_checkov_coverage(coverage) and not (parsing_errors or loader_skips):
                 if code == (1 if failures else 0):
                     state = "findings" if failures else "clean"
                 else:

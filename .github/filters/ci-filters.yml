@@ -320,7 +320,7 @@ helm-osac-installer:
 
 # Selects advisory renders for changes to the scanner and its CI inputs.
 advisory-workload-checks:
-  - '{tools/advisory-workload-checks.py,tools/fixtures/osac-ui-chart-ci-values.yaml,.github/workflows/advisory-helm.yaml}'
+  - '{tools/advisory-workload-checks.py,tools/checkov-manifest-coverage.py,tools/fixtures/osac-ui-chart-ci-values.yaml,.github/workflows/advisory-helm.yaml}'
 
 advisory-buf:
   - '{.github/workflows/advisory-buf.yaml,tools/advisory-buf-breaking.sh}'

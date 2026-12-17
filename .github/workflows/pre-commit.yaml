@@ -20,12 +20,6 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - uses: ./.github/actions/setup-python
-    # Findings and scanner/setup failures are advisory during baseline cleanup.
-    # The script writes an explicit incomplete status on execution failures.
-    - name: Advisory ShellCheck, actionlint, and Hadolint
-      id: advisory-linters
-      continue-on-error: true
-      run: python3 tools/advisory-linters.py
     - uses: ./.github/actions/setup-go
       with:
         working-directory: fulfillment-service

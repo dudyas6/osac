@@ -132,14 +132,14 @@ policy has that key nobody may, and the workflow refuses. The refusals, what it 
 A change under a directory runs the parts below, and a part that applies has to pass before `CI` does: there is no way
 to merge around it (only an organization admin bypassing the rule). Everything else shows as skipped inside the run. Every
 change also runs `pre-commit` and `dependency-review`. `ci-tests.yml` and `filters/ci-filters.yml` are the source.
-The existing `pre-commit` job also runs report-only ShellCheck, actionlint and
-Hadolint scans on tracked first-party files. The path-scoped advisory Helm job
+A parallel advisory job runs report-only ShellCheck, actionlint and Hadolint
+scans on tracked first-party files. The path-scoped advisory Helm job
 directly lints and renders the UI chart, validates component and installer
 renders against strict pinned schemas, and compares KubeLinter with Checkov on
 the same first-party component renders. Proto changes also get advisory public
 API compatibility checking, and CSI changes get an advisory `make test` run.
-The required `CI` job can finish while the advisory Helm, API, and CSI jobs
-are still running.
+The required `CI` job can finish while any of these advisory jobs are still
+running.
 Pins, scope, local commands, results, and timing are in the
 [CI linting guide](../docs/testing/ci-linting.md). Findings and incomplete scans
 remain visible without failing `CI` during baseline cleanup.
